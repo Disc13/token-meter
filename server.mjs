@@ -1,6 +1,5 @@
 ﻿// token-meter — 本地 agent token 用量汇总
 // 零运行时依赖: Node >=22.13 (node:sqlite), 仅托盘小窗与本地 API
-import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import http from 'node:http';
 import os from 'node:os';
@@ -9,6 +8,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.mjs';
 import { readUi as readUiSettings, saveUi } from './ui-settings.mjs';
+import { readDatabase } from './sqlite-read.mjs';
+import { createSourceScanner } from './source-scan.mjs';
 
 const MACHINE = os.hostname();
 const DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -110,25 +111,6 @@ function* jsonlFiles(dir) {
   }
 }
 const rec = (o) => ({ machine: MACHINE, in: 0, out: 0, cr: 0, cw: 0, cost: null, ...o });
-
-// 正在运行的 app 的 SQLite 不能直接读（WAL 读锁可能让写入方 BUSY 崩溃），
-// 复制 db+wal+shm 到临时目录再打开副本
-function openDbCopy(p) {
-  if (!p || !fs.existsSync(p)) return null;
-  const tmp = path.join(os.tmpdir(), `tm-${path.basename(p)}-${process.pid}-${Date.now()}`);
-  for (const s of ['', '-wal', '-shm']) {
-    try { fs.copyFileSync(p + s, tmp + s); } catch {}
-  }
-  let db;
-  try { db = new DatabaseSync(tmp, { readOnly: true }); }
-  catch (e) { for (const s of ['', '-wal', '-shm']) try { fs.unlinkSync(tmp + s); } catch {} throw e; }
-  db._tmp = tmp;
-  return db;
-}
-function closeDb(db) {
-  try { db.close(); } catch {}
-  if (db._tmp) for (const s of ['', '-wal', '-shm']) try { fs.unlinkSync(db._tmp + s); } catch {}
-}
 
 // Claude Code 系格式（claude / cmdc）的 jsonl 扫描器。
 // 记录是流式递增快照：同一条 assistant 消息会写多行 usage（output 1→1→279），
@@ -382,14 +364,17 @@ function scanClaude() {
   return scanClaudeLike(PATHS.claude, 'claude', { inputIncludesCache: false, billing: 'list' });
 }
 
-function scanOpencode() {
+function scanOpencode(file = PATHS.opencode) {
   // 用 message 表而不是 session 表：session 的 token 是累计值，
   // 长期会话会把历史用量都算到创建日；message.data 里有逐条 tokens/cost/modelID
-  const out = [];
-  const db = openDbCopy(PATHS.opencode);
-  if (!db) return out;
-  try {
-    for (const m of db.prepare("select time_created, data from message where instr(data,'\"tokens\"')>0").all()) {
+  return readDatabase(file, db => {
+    const out = [];
+    // Return only usage fields, not user messages' potentially huge diff patches.
+    const sql = `SELECT time_created, json_object(
+      'tokens',json_extract(data,'$.tokens'),'modelID',json_extract(data,'$.modelID'),
+      'model',json_extract(data,'$.model'),'cost',json_extract(data,'$.cost')) AS data
+      FROM message WHERE CASE WHEN json_valid(data) THEN json_type(data,'$.tokens')='object' ELSE 0 END`;
+    for (const m of db.prepare(sql).iterate()) {
       try {
         const j = JSON.parse(m.data);
         const tk = j.tokens; if (!tk || !(tk.input || tk.output)) continue;
@@ -401,22 +386,29 @@ function scanOpencode() {
           billing: typeof j.cost === 'number' && j.cost > 0 ? 'gateway' : 'none' }));
       } catch {}
     }
-  } finally { closeDb(db); }
-  return out;
+    return out;
+  });
 }
 
-function scanDevin() {
-  const out = [];
-  const db = openDbCopy(PATHS.devin);
-  if (!db) return out;
-  try {
+function scanDevin(file = PATHS.devin) {
+  return readDatabase(file, db => {
+    const out = [];
     const models = {};
-    for (const s of db.prepare('select id, model from sessions').all()) models[s.id] = s.model;
+    for (const s of db.prepare('select id, model from sessions').iterate()) models[s.id] = s.model;
     // message_nodes 是 DAG 不是日志：每回合把整条对话链重新物化，同一条消息存 2~7 份。
     // request_id 标识底层 API 调用，副本共用；message_id 是兜底。按 (session, id) 去重。
     // 实测本机朴素求和虚高 2.39x（600.8M → 251.7M）。
     const seen = new Set();
-    for (const n of db.prepare('select session_id, chat_message, created_at from message_nodes').all()) {
+    const sql = `SELECT session_id,created_at,json_object(
+      'role',json_extract(chat_message,'$.role'),'message_id',json_extract(chat_message,'$.message_id'),
+      'metadata',json_object('metrics',json_extract(chat_message,'$.metadata.metrics'),
+        'num_tokens',json_extract(chat_message,'$.metadata.num_tokens'),
+        'request_id',json_extract(chat_message,'$.metadata.request_id'),
+        'generation_model',json_extract(chat_message,'$.metadata.generation_model'),
+        'started_generation_at',json_extract(chat_message,'$.metadata.started_generation_at'),
+        'created_at',json_extract(chat_message,'$.metadata.created_at'))) AS chat_message
+      FROM message_nodes WHERE json_valid(chat_message)`;
+    for (const n of db.prepare(sql).iterate()) {
       try {
         const j = JSON.parse(n.chat_message);
         if ((j.role || 'assistant') !== 'assistant') continue;
@@ -442,138 +434,66 @@ function scanDevin() {
           in: inTk, out: outTk, cr: crTk, cw: cwTk, billing: 'plan' }));
       } catch {}
     }
-  } finally { closeDb(db); }
-  return out;
+    return out;
+  });
 }
 
 // Cursor 的 bubble.tokenCount 全是 0。估算按两步：
 // 1. 汉字按 1 token、其余按 4 字符 1 token，计入正文、思考和工具结果
 // 2. 同一会话按时间重放：每轮新输入算未命中，此前上下文算缓存读，上下文封顶 256K（Grok 长上下文分界）
-// state.vscdb 1GB+，放 worker，先复制再读。
-const CURSOR_WORKER = `
-const { parentPort, workerData } = require('node:worker_threads');
-const { DatabaseSync } = require('node:sqlite');
-const fs = require('node:fs');
-const path = require('node:path');
-const os = require('node:os');
-const CAP = 256000;
-function estTok(str) {
-  if (!str) return 0;
-  let cjk = 0, other = 0;
-  for (let i = 0; i < str.length; i++) {
-    const c = str.charCodeAt(i);
-    if (c >= 0x4E00 && c <= 0x9FFF) cjk++;
-    else other++;
-  }
-  return cjk + Math.ceil(other / 4);
-}
-function blob(v) {
-  if (!v) return '';
-  if (typeof v === 'string') return v;
-  try { return JSON.stringify(v); } catch { return ''; }
-}
-const p = workerData.path;
-const out = [];
-if (p && fs.existsSync(p)) {
-  const tmp = path.join(os.tmpdir(), 'tm-state-' + process.pid + '.vscdb');
-  for (const s of ['', '-wal', '-shm']) { try { fs.copyFileSync(p + s, tmp + s); } catch {} }
-  const db = new DatabaseSync(tmp, { readOnly: true });
-  try {
-    const convModel = new Map();
-    for (const r of db.prepare("select key, value from cursorDiskKV where key >= 'composerData:' and key < 'composerData;'").iterate()) {
-      try {
-        const v = Buffer.isBuffer(r.value) ? r.value.toString() : String(r.value);
-        const j = JSON.parse(v);
-        const name = j.modelConfig && j.modelConfig.modelName;
-        if (name) convModel.set(String(r.key).slice('composerData:'.length), name);
-      } catch {}
-    }
-    const groups = new Map();
-    const stmt = db.prepare("select key, value from cursorDiskKV where key >= 'bubbleId:' and key < 'bubbleId;'");
-    for (const r of stmt.iterate()) {
-      try {
-        const v = Buffer.isBuffer(r.value) ? r.value.toString() : (r.value instanceof Uint8Array ? Buffer.from(r.value).toString() : r.value);
-        if (typeof v !== 'string' || !v.includes('tokenCount')) continue;
-        const j = JSON.parse(v);
-        const text = (j.text || '') + (j.richText || '') + (typeof j.thinking === 'string' ? j.thinking : '')
-          + blob(j.allThinkingBlocks) + blob(j.toolResults) + blob(j.attachedCodeChunks);
-        const tok = estTok(text);
-        if (!tok) continue;
-        const parts = String(r.key).split(':');
-        const conv = parts.length >= 3 ? parts[1] : 'x';
-        const arr = groups.get(conv) || [];
-        arr.push({
-          t: Date.parse(j.createdAt || 0) || 0,
-          user: j.type === 'user' || j.type === 1,
-          tok,
-          model: (j.modelInfo && j.modelInfo.modelName) || '',
-        });
-        groups.set(conv, arr);
-      } catch {}
-    }
-    for (const [conv, arr] of groups) {
-      arr.sort((a, b) => a.t - b.t);
-      const q = [];
-      let ctx = 0, pending = 0, asst = 0, model = convModel.get(conv) || 'default', turnT = 0;
-      const pushCtx = (n) => {
-        if (!n) return;
-        q.push(n); ctx += n;
-        while (ctx > CAP && q.length > 1) ctx -= q.shift();
-      };
-      const flush = () => {
-        if (!asst) return;
-        out.push({ cli: 'cursor', model, machine: workerData.machine, t: turnT,
-          in: pending, out: asst, cr: ctx, cw: 0, cost: null, billing: 'estimate' });
-        pushCtx(pending + asst);
-        pending = 0; asst = 0;
-      };
-      for (const b of arr) {
-        if (b.model) model = b.model;
-        if (b.user) { if (asst) flush(); pending += b.tok; }
-        else { asst += b.tok; turnT = b.t || turnT; }
-      }
-      flush();
-    }
-  } finally { db.close(); for (const s of ['', '-wal', '-shm']) { try { fs.unlinkSync(tmp + s); } catch {} } }
-}
-parentPort.postMessage(out);
-`;
+// 大库估算放在 worker；按键分页只读，每页结束即释放读取事务。
+const CURSOR_WORKER = new URL('./cursor-scan.mjs', import.meta.url);
 
 let cursorWorker = null;
+let cursorEstimateError = null;
+function cursorScanFailed(error) {
+  if (cursorEstimateError) cache.errs = cache.errs.filter(e => e !== cursorEstimateError);
+  cursorEstimateError = 'cursor: ' + error.message;
+  cache.errs.push(cursorEstimateError);
+  cache.sources.cursor = { ...cache.sources.cursor, pending: false,
+    estimateStale: !!cache.cursorAt, estimateError: error.message };
+}
 function startCursorScan() {
   if (cursorWorker) return;
-  cursorWorker = new Worker(CURSOR_WORKER, { eval: true, workerData: { machine: MACHINE, path: PATHS.cursor } });
+  cache.cursorAttemptAt = Date.now();
+  if (!PATHS.cursor || !fs.existsSync(PATHS.cursor)) {
+    if (cache.cursorAt && PATHS.cursor) cursorScanFailed(new Error('数据库文件暂时不可用'));
+    return;
+  }
+  cursorWorker = new Worker(CURSOR_WORKER, { workerData: { machine: MACHINE, path: PATHS.cursor } });
   const worker = cursorWorker;
   cache.sources.cursor = {...cache.sources.cursor,pending:true};
-  const kill = setTimeout(() => { try { cursorWorker?.terminate(); } catch {} }, 300000);
-  cursorWorker.on('message', (recs) => {
+  let timedOut = false;
+  const kill = setTimeout(() => { timedOut = true; void worker.terminate(); }, 300000);
+  worker.on('message', (recs) => {
+    if (cursorWorker !== worker || timedOut) return;
     cache.records = cache.records.filter(r => r.cli !== 'cursor').concat(recs);
-    cache.sources.cursor = { ...cache.sources.cursor, estRecords: recs.length,pending:false };
+    if (cursorEstimateError) cache.errs = cache.errs.filter(e => e !== cursorEstimateError);
+    cursorEstimateError = null;
+    cache.sources.cursor = { ...cache.sources.cursor, estRecords: recs.length, pending: false,
+      estimateStale: false, estimateError: null, estimateLastSuccessAt: Date.now() };
     cache.cursorAt = Date.now();
     cursorWorker = null; clearTimeout(kill);
   });
-  cursorWorker.on('error', (e) => {
-    cache.errs.push('cursor: ' + e.message);
-    cache.sources.cursor.pending = false;
+  worker.on('error', (e) => {
+    if (cursorWorker !== worker) return;
+    cursorScanFailed(e);
     cursorWorker = null; clearTimeout(kill);
   });
   worker.on('exit', code => {
     if (cursorWorker !== worker) return;
-    clearTimeout(kill); cursorWorker = null; cache.sources.cursor.pending = false;
-    if (code) cache.errs.push('cursor: 后台扫描未完成，请重新扫描');
+    clearTimeout(kill); cursorWorker = null;
+    cursorScanFailed(new Error(timedOut ? '后台扫描超时，保留上次结果' : '后台扫描未完成，请重新扫描'));
   });
 }
 
-function scanCursor() {
+function scanCursor(file = PATHS.cursor ? PATHS.cursorTracking : null) {
   const meta = { requests: 0, models: [], note: 'token 按会话重放估算（汉字 1、其余 /4，上下文封顶 256K）' };
-  const p = PATHS.cursor ? PATHS.cursorTracking : null;
-  if (p && fs.existsSync(p)) {
-    const db = openDbCopy(p);
-    try {
-      meta.requests = db.prepare('select count(*) c from ai_code_hashes').get().c;
-      meta.models = db.prepare('select distinct model from ai_code_hashes where model is not null').all().map(r => r.model).filter(Boolean);
-    } finally { closeDb(db); }
-  }
+  const tracking = readDatabase(file, db => ({
+    requests: db.prepare('select count(*) c from ai_code_hashes').get().c,
+    models: db.prepare('select distinct model from ai_code_hashes where model is not null').all().map(r => r.model).filter(Boolean),
+  }));
+  if (tracking) Object.assign(meta, tracking);
   return { recs: [], meta };
 }
 
@@ -582,20 +502,7 @@ const SOURCES = [
   ['opencode', scanOpencode], ['devin', scanDevin], ['cursor', scanCursor],
 ];
 
-function scanAll() {
-  const t0 = performance.now();
-  const records = []; const errs = []; const sources = {};
-  for (const [name, fn] of SOURCES) {
-    try {
-      const r = fn();
-      const recs = Array.isArray(r) ? r : r.recs;
-      records.push(...recs);
-      sources[name] = { records: recs.length, ...(r.meta || {}) };
-    }
-    catch (e) { errs.push(`${name}: ${e.message}`); sources[name] = { records: 0, error: e.message }; }
-  }
-  return { records, errs, sources, ms: Math.round(performance.now() - t0) };
-}
+const scanAll = createSourceScanner(SOURCES);
 
 // ---------- 聚合 ----------
 function aggregate(records, rangeMs) {
@@ -714,20 +621,28 @@ function aggregate(records, rangeMs) {
 let cache = { at: 0, records: [], errs: [], sources: {}, ms: 0 };
 function refresh(force = false) {
   const s = scanAll();
-  const cursorAt = cache.cursorAt || 0;
-  cache = { at: Date.now(), ...s,cursorAt, records: cache.records.filter(r => r.cli === 'cursor').concat(s.records) };
-  if (force || Date.now()-cursorAt > 15*60000) startCursorScan();
+  const cursorAt = cache.cursorAt || 0, cursorAttemptAt = cache.cursorAttemptAt || 0;
+  const estimate = Object.fromEntries(Object.entries(cache.sources.cursor || {})
+    .filter(([key]) => ['estRecords','pending','estimateStale','estimateError','estimateLastSuccessAt'].includes(key)));
+  cache = { at: Date.now(), ...s, cursorAt, cursorAttemptAt,
+    records: cache.records.filter(r => r.cli === 'cursor').concat(s.records) };
+  cache.sources.cursor = { ...cache.sources.cursor, ...estimate };
+  if (cursorEstimateError) cache.errs.push(cursorEstimateError);
+  if (force || Date.now()-cursorAttemptAt > (cursorEstimateError ? 60000 : 15*60000)) startCursorScan();
   return cache;
 }
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-export { scanCodex, codexAdvance, usageVec, aggregate, rateFor, listUsd, scanAll };
+export { scanCodex, codexAdvance, usageVec, aggregate, rateFor, listUsd, scanAll, scanOpencode, scanDevin, scanCursor };
 if (isMain && process.argv.includes('--audit')) {
   const s = scanAll();
   const cursorRecs = await new Promise((resolve, reject) => {
-    const w = new Worker(CURSOR_WORKER, { eval: true, workerData: { machine: MACHINE, path: PATHS.cursor } });
-    const kill = setTimeout(() => reject(new Error('cursor scan timeout')), 300000);
-    w.on('message', (recs) => { clearTimeout(kill); resolve(recs); });
-    w.on('error', (e) => { clearTimeout(kill); reject(e); });
+    const w = new Worker(CURSOR_WORKER, { workerData: { machine: MACHINE,
+      path: PATHS.cursor && fs.existsSync(PATHS.cursor) ? PATHS.cursor : null } });
+    let done = false;
+    const kill = setTimeout(() => { done = true; void w.terminate(); reject(new Error('cursor scan timeout')); }, 300000);
+    w.on('message', (recs) => { done = true; clearTimeout(kill); resolve(recs); });
+    w.on('error', (e) => { done = true; clearTimeout(kill); reject(e); });
+    w.on('exit', () => { if (!done) { clearTimeout(kill); reject(new Error('cursor scan exited without results')); } });
   });
   const a = aggregate(s.records.concat(cursorRecs), null);
   console.log(JSON.stringify({
@@ -750,7 +665,8 @@ if (isMain) http.createServer((req, res) => {
       try {
         const records = scanCodex();
         cache.records = cache.records.filter(r=>r.cli !== 'codex').concat(records);
-        cache.sources.codex = {records:records.length};
+        scanAll.remember('codex', records);
+        cache.sources.codex = {records:records.length,lastSuccessAt:Date.now(),stale:false};
         cache.codexAt = Date.now();
       } catch (e) { cache.errs.push('codex: '+e.message); }
     }

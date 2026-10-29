@@ -101,6 +101,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -RemoveA
 
 Cursor 当前采用估算方式，不适合用作精确对账依据。不同 Agent 的记录格式与用量定义也可能存在差异。
 
+数据源暂时无法读取时，会提示异常并保留本次运行中上次成功的统计；恢复后自动更新。若尚无成功记录，应以异常提示为准，不能将空结果视为实际零用量。
+
 ## 本地与隐私
 
 用量数据在本机读取和处理，不需要提供 API Key，也不会将 Agent 历史上传到远程服务。本地服务只监听 `127.0.0.1`。个人配置、界面偏好和本地日志不纳入版本控制。
@@ -117,7 +119,7 @@ Cursor 当前采用估算方式，不适合用作精确对账依据。不同 Age
 后端使用 Node.js 内置模块，托盘界面由 PowerShell 与 WebView2 承载。运行核心测试：
 
 ```powershell
-node --test server.test.mjs config.test.mjs ui-settings.test.mjs panel-motion.test.mjs
+node --test server.test.mjs config.test.mjs ui-settings.test.mjs panel-motion.test.mjs sqlite-read.test.mjs database-scan.test.mjs
 ```
 
 宣传片源码与说明见 [video/README.md](video/README.md)。第三方 TokenBar 参考代码的授权见 [licenses/TokenBar-LICENSE.txt](licenses/TokenBar-LICENSE.txt)。
