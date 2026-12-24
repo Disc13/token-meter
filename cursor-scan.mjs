@@ -1,7 +1,7 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import fs from 'node:fs';
 import { readKeyPages } from './sqlite-read.mjs';
-import { notePrompt, promptChars } from './prompts.mjs';
+import { assignModel, notePrompt, promptChars } from './prompts.mjs';
 
 // Cursor often stores two representations of the very same submission.
 function cursorText(j) {
@@ -58,20 +58,22 @@ export function scanCursorData(p, machine) {
       if (typeof v !== 'string') continue;
       const j = JSON.parse(v);
       const user = j.type === 'user' || j.type === 1;
+      let prompt;
       if (user && !j.isSynthetic && !j.isToolResult && ((typeof j.text === 'string' && j.text.trim()) || j.richText || j.images?.length || j.attachedCodeChunks?.length)) {
-        notePrompt(prompts, j.bubbleId || r.key, j.createdAt, promptChars(cursorText(j), 'cursor'));
+        prompt = notePrompt(prompts, j.bubbleId || r.key, j.createdAt, promptChars(cursorText(j), 'cursor'));
       }
-      if (!v.includes('tokenCount')) continue;
+      const metered = v.includes('tokenCount');
+      if (!metered && !prompt) continue;
       const text = (j.text || '') + (j.richText || '') + (typeof j.thinking === 'string' ? j.thinking : '')
         + blob(j.allThinkingBlocks) + blob(j.toolResults) + blob(j.attachedCodeChunks);
-      const tok = estTok(text);
-      if (!tok) continue;
+      const tok = metered ? estTok(text) : 0;
+      if (!tok && !prompt) continue;
       const parts = String(r.key).split(':');
       const conv = parts.length >= 3 ? parts[1] : 'x';
       const arr = groups.get(conv) || [];
       arr.push({
         t: Date.parse(j.createdAt || 0) || 0,
-        user,
+        user, prompt,
         tok,
         model: (j.modelInfo && j.modelInfo.modelName) || '',
       });
@@ -81,6 +83,7 @@ export function scanCursorData(p, machine) {
   for (const [conv, arr] of groups) {
     arr.sort((a, b) => a.t - b.t);
     const q = [];
+    const inputs = [];
     let ctx = 0, pending = 0, asst = 0, model = convModel.get(conv) || 'default', turnT = 0;
     const pushCtx = (n) => {
       if (!n) return;
@@ -95,10 +98,16 @@ export function scanCursorData(p, machine) {
       pending = 0; asst = 0;
     };
     for (const b of arr) {
+      if (b.prompt) inputs.push(b);
+      if (!b.user && inputs.length) {
+        for (const input of inputs.splice(0)) assignModel(input.prompt, b.model || input.model || convModel.get(conv));
+      }
+      if (!b.tok) continue;
       if (b.model) model = b.model;
       if (b.user) { if (asst) flush(); pending += b.tok; }
       else { asst += b.tok; turnT = b.t || turnT; }
     }
+    for (const input of inputs) assignModel(input.prompt, input.model || convModel.get(conv));
     flush();
   }
   return { recs: out, prompts: [...prompts.values()] };

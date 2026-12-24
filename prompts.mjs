@@ -47,4 +47,11 @@ export function notePrompt(map, id, time, chars) {
   if (!id || !(t > 0) || !Number.isFinite(t)) return;
   const prior = map.get(id);
   if (!prior || t < prior.t || (t === prior.t && !prior.chars && chars)) map.set(id, {t, chars});
+  return map.get(id);
+}
+
+// The first reply owns the prompt. Further tool steps, retries and model
+// changes may contribute tokens but must never duplicate the submission.
+export function assignModel(prompt, model) {
+  if (prompt && !prompt.model && typeof model === 'string' && model && model !== '?' && model !== 'unknown') prompt.model = model;
 }

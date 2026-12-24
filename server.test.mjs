@@ -50,13 +50,34 @@ test('Claude and cmdc exclude tool results, injected records and replayed IDs',t
  const f=fixture(t,[[cmd(1,'x'),cmd(2,'x'),cmd(3,'y'),cmd(4,'z',true)]]);
  assert.equal(scanClaudeLike(path.dirname(f[0]),'cmdc',{}).prompts.length,2);
 });
-test('prompt-only hours and months stay independent of token requests, prices and model totals',()=>{
+test('Codex uses the reply for each turn, without reassigning prior prompts to later tool steps',t=>{
+ const prompt=(id)=>event('event_msg',{type:'item_completed',turn_id:id,item:{id,type:'UserMessage',content:[{type:'text',text:'hi'}]}});
+ const reply=(id,model)=>event('token_usage_record',{turn_id:id,model,usage:vec(1,1,1),response_id:model});
+ const r=scanCodexData(fixture(t,[[meta('root'),prompt('a'),reply('a','one'),reply('a','tool'),prompt('b'),reply('b','two')]]));
+ assert.deepEqual(r.prompts.map(p=>p.model),['one','two']);
+});
+test('model rows sum across agents, including prompts without usage and models without prompts',()=>{
+ const t=Date.now();
+ const runs=['dsh','codex'].map(cli=>({t,cli,model:'shared',machine:'pc',in:10,cr:0,cw:0,out:1}));
+ const a=aggregate([...runs,{...runs[0],model:'tool'}],null,[
+  {t,cli:'dsh',model:'shared',chars:12},{t,cli:'codex',model:'shared',chars:4},{t,cli:'dsh',model:'selected',chars:3}]);
+ assert.equal(a.byModel.find(r=>r.name==='shared').chars,16);
+ assert.equal(a.byModel.find(r=>r.name==='shared').prompts,2);
+ assert.equal(a.byModel.find(r=>r.name==='tool').prompts,0);
+ assert.equal(a.byCliModel.dsh.find(r=>r.name==='selected').tokens,0);
+ for(const key of ['tokens','chars','prompts']){
+  assert.equal(a.byModel.reduce((n,r)=>n+r[key],0),a[key]);
+  for(const cli of a.byCli)assert.equal(a.byCliModel[cli.name].reduce((n,r)=>n+r[key],0),cli[key]);
+ }
+});
+test('prompt-only hours and months stay independent of token requests and prices',()=>{
  const now=Date.now(),past=new Date(now);past.setDate(past.getDate()-45);
  const inputs=[now,now,past.getTime(),now+864e5].map((t,chars)=>({t,cli:'dsh',chars}));
  const recs=[{cli:'codex',machine:'pc',model:'gpt-6.1-sol',t:now,in:2,out:3,cr:0,cw:0}];
  for(const range of [864e5,7*864e5,30*864e5,null]){
   const a=aggregate(recs,range,inputs);
-  assert.equal(a.tokens,5);assert.equal(a.codex.requests,1);assert.equal(a.byModel.length,1);
+  assert.equal(a.tokens,5);assert.equal(a.codex.requests,1);assert.equal(a.byModel.length,2);
+  assert.equal(a.byModel.find(r=>r.name==='未归属').prompts,a.prompts);
   assert.equal(a.prompts,range==null?3:2);assert.equal(a.byCli.find(r=>r.name==='dsh').prompts,a.prompts);
   assert.equal(a.promptStacks.reduce((n,b)=>n+(b.parts.dsh||0),0),a.prompts);
   assert.equal(a.chars,range==null?3:1);

@@ -148,6 +148,16 @@ test('every incomplete frame prefix is excluded; checksummed, empty and skippabl
 });
 
 const input = (seq,id,kind='user') => event('user/message',seq,{role:'user',id,source:{kind},content:[{type:'text',text:'private'}]});
+test('Harness model changes and compaction keep one model per prompt and never cross a turn boundary', t => {
+  const f=fixture(t);
+  f.write('main',[head('main'),event('turn/start',0),input(1,'a'),route(2,'first'),
+    event('compaction/summary',3,{usage:u(1),model:'compact'}),message(4,u(3)),route(5,'other'),message(6,u(4),2),
+    event('turn/end',7),event('turn/start',8),input(9,'b'),route(10,'second'),message(11,u(3),3),
+    event('turn/end',12),route(13,'pending'),input(14,'c')]);
+  const result = scanDsh(f.root);
+  assert.deepEqual(result.prompts.map(p=>p.model),['first','second','pending']);
+  assert.equal(total(result),11);
+});
 test('dsh counts only direct input, skipping seed history, delegated work and automated context', t => {
   const f = fixture(t);
   const main = [head('main'),input(1,'one'),input(2,'one'),input(3,'auto','runtime-context'),input(4,'job','tool-jobs')];
@@ -193,6 +203,7 @@ test('configured dsh source appears in API and panel, fast refresh updates it, r
   rows.push(message(2, u(9), 2),input(3,'first')); fs.writeFileSync(file, rows.map(v => JSON.stringify(v) + '\n').join(''));
   stats = await read(); assert.equal(stats.tokens, 25); assert.equal(stats.sources.dsh.records, 2);
   assert.equal(stats.prompts,1);assert.equal(stats.byCli[0].prompts,1);assert.equal(stats.chars,7);
+  assert.equal(stats.byCliModel.dsh[0].chars,7);assert.equal(stats.byModel[0].prompts,1);
   fs.writeFileSync(file, '{broken\n'); stats = await read(true);
   assert.equal(stats.tokens, 25); assert.equal(stats.sources.dsh.stale, true); assert.match(stats.errs.join(' '), /dsh/);
   assert.equal(stats.prompts,1);assert.equal(stats.chars,7);

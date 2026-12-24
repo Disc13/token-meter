@@ -11,7 +11,7 @@ import { readUi as readUiSettings, saveUi } from './ui-settings.mjs';
 import { readDatabase } from './sqlite-read.mjs';
 import { createSourceScanner } from './source-scan.mjs';
 import { scanDsh } from './dsh.mjs';
-import { notePrompt, promptChars } from './prompts.mjs';
+import { assignModel, notePrompt, promptChars } from './prompts.mjs';
 
 const MACHINE = os.hostname();
 const DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -136,6 +136,7 @@ function scanClaudeLike(dir, cli, opt) {
   for (const f of jsonlFiles(dir)) {
     if (isWorkflowJournal(f)) continue;
     const child = f.split(/[\\/]/).includes('subagents');
+    const pending = [];
     for (const line of fs.readFileSync(f, 'utf8').split('\n')) {
       if (!line.includes('"usage"') && !line.includes('"user"')) continue;
       try {
@@ -146,8 +147,9 @@ function scanClaudeLike(dir, cli, opt) {
           if (child || j.isSidechain || j.agentId || j.isMeta || j.isCompactSummary || j.toolUseResult ||
               meta.injected || !userContent(msg.content)) continue;
           if (cli === 'cmdc' && meta.source && !['user','steering','followup'].includes(meta.source)) continue;
-          notePrompt(prompts, meta.messageId || j.promptId || j.uuid || j.id || msg.id,
+          const prompt = notePrompt(prompts, meta.messageId || j.promptId || j.uuid || j.id || msg.id,
             meta.createdAt ?? j.timestamp ?? msg.timestamp, promptChars(msg.content, cli));
+          if (prompt) pending.push(prompt);
           continue;
         }
         // claude 写 type:'assistant'，cmdc 写 type:'message'，其余类型（user/summary 等）不带 usage
@@ -155,6 +157,9 @@ function scanClaudeLike(dir, cli, opt) {
         const u = j.message?.usage || j.usage; if (!u) continue;
         const model = msg.model || j.model || '?'; // cmdc 的 model 在顶层
         if (model === '<synthetic>') continue; // 本地记账条目，不是真实调用
+        if (model !== '?' && !j.isSidechain && !j.agentId) {
+          for (const input of pending.splice(0)) assignModel(input, model);
+        }
         const rawIn = u.inputTokens || u.input_tokens || 0;
         const cr = u.cacheReadTokens || u.cache_read_input_tokens || 0;
         const cw = u.cacheWriteTokens || u.cache_creation_input_tokens || 0;
@@ -301,7 +306,7 @@ function codexEvents(f) {
             thread:p.thread_id, turn:p.turn_id, id:p.item?.id || p.message_id});
         }
       } else if (j.type === 'turn_context') {
-        events.push({...j, payload:{model:p.model, service_tier:p.service_tier}});
+        events.push({...j, payload:{model:p.model, turn_id:p.turn_id, service_tier:p.service_tier}});
       } else if (j.type === 'token_usage_record' || p.type === 'token_count' || p.type === 'model/rerouted') events.push(j);
     } catch {} // 正在写入的末行稍后重扫
   }
@@ -353,9 +358,33 @@ function scanCodexData(files = codexRolloutFiles()) {
       const modern = inputs.filter(e => e.modern);
       const modernTurns = new Set(modern.map(e => e.turn).filter(Boolean));
       const modernTimes = new Set(modern.map(e => e.timestamp));
+      const turns = new Map(), context = new Map(), legacy = new Map();
+      let current = null, selected = null;
+      const pending = [];
+      for (const event of item.events) {
+        const p = event.payload || {};
+        if (event.type === 'turn_context') {
+          current = p.turn_id; selected = p.model;
+          if (current) context.set(current, selected);
+          pending.length = 0;
+        } else if (p.type === 'model/rerouted') {
+          selected = p.to_model || p.toModel || selected;
+          if (current) context.set(current, selected);
+        } else if (event.type === 'prompt') {
+          legacy.set(event, selected);
+          if (!event.turn) pending.push(event);
+        } else if (event.type === 'token_usage_record' || p.type === 'token_count') {
+          if (p.thread_id && item.meta?.ownId && p.thread_id !== item.meta.ownId) continue;
+          const model = p.model || p.info?.model || p.info?.model_name;
+          const turn = p.turn_id || current;
+          if (model && turn && !turns.has(turn)) turns.set(turn,model);
+          if (model) for (const input of pending.splice(0)) legacy.set(input, model);
+        }
+      }
       for (const e of inputs) {
         if (!e.modern && (modernTurns.has(e.turn) || (!e.turn && modernTimes.has(e.timestamp)))) continue;
-        notePrompt(prompts, e.id || [item.meta?.ownId || item.f,e.turn,e.ordinal ?? e.timestamp].join(':'), e.timestamp, e.chars);
+        const input = notePrompt(prompts, e.id || [item.meta?.ownId || item.f,e.turn,e.ordinal ?? e.timestamp].join(':'), e.timestamp, e.chars);
+        assignModel(input, turns.get(e.turn) || context.get(e.turn) || legacy.get(e));
       }
     }
     const st = { model:'', serviceTier:null, peak:{...vZero,...base}, peakTotal:base ? vTotal(base) : 0,
@@ -418,23 +447,27 @@ function scanOpencodeData(file = PATHS.opencode) {
     const parts = columns('part'), sessions = columns('session'), messages = columns('message');
     const supported = parts.has('message_id') && parts.has('data') && sessions.has('parent_id') &&
       sessions.has('id') && messages.has('session_id') && messages.has('id');
-    const prompts = [];
+    const prompts = [], requests = new Map(), replies = new Map();
     if (supported) {
-      const messages = db.prepare(`SELECT m.id, coalesce(json_extract(m.data,'$.time.created'),m.time_created) AS t
+      const messages = db.prepare(`SELECT m.id, coalesce(json_extract(m.data,'$.time.created'),m.time_created) AS t,
+          json_extract(m.data,'$.model.modelID') AS selected
         FROM message m JOIN session s ON s.id=m.session_id
         WHERE s.parent_id IS NULL AND CASE WHEN json_valid(m.data) THEN json_extract(m.data,'$.role')='user' END`);
       const inputParts = db.prepare(`SELECT CASE json_extract(data,'$.type')
           WHEN 'text' THEN json_extract(data,'$.text') WHEN 'subtask' THEN json_extract(data,'$.prompt') END AS body
         FROM part WHERE message_id=? AND CASE WHEN json_valid(data) THEN
           json_extract(data,'$.type') IN ('text','file','subtask') AND NOT coalesce(json_extract(data,'$.synthetic'),0) END`);
-      for (const {id,t} of messages.iterate()) {
+      for (const {id,t,selected} of messages.iterate()) {
         const parts = inputParts.all(id);
-        if (parts.length) prompts.push({t, chars:promptChars(parts.map(p => p.body), 'opencode')});
+        if (parts.length) {
+          const prompt = {t, chars:promptChars(parts.map(p => p.body), 'opencode')};
+          prompts.push(prompt); requests.set(id, {prompt, selected});
+        }
       }
     }
     // Return only usage fields, not user messages' potentially huge diff patches.
     const sql = `SELECT time_created, json_object(
-      'tokens',json_extract(data,'$.tokens'),'modelID',json_extract(data,'$.modelID'),
+      'parent',json_extract(data,'$.parentID'),'tokens',json_extract(data,'$.tokens'),'modelID',json_extract(data,'$.modelID'),
       'model',json_extract(data,'$.model'),'cost',json_extract(data,'$.cost')) AS data
       FROM message WHERE CASE WHEN json_valid(data) THEN json_type(data,'$.tokens')='object' ELSE 0 END`;
     for (const m of db.prepare(sql).iterate()) {
@@ -442,6 +475,9 @@ function scanOpencodeData(file = PATHS.opencode) {
         const j = JSON.parse(m.data);
         const tk = j.tokens; if (!tk || !(tk.input || tk.output)) continue;
         const model = j.modelID || j.model?.modelID || j.model?.id || '?';
+        if (model !== '?' && requests.has(j.parent) && (!replies.has(j.parent) || replies.get(j.parent).t > m.time_created)) {
+          replies.set(j.parent, {model, t:m.time_created});
+        }
         out.push(rec({ cli: 'opencode', model, t: m.time_created,
           in: tk.input || 0, out: (tk.output || 0) + (tk.reasoning || 0),
           cr: tk.cache?.read || 0, cw: tk.cache?.write || 0,
@@ -449,6 +485,7 @@ function scanOpencodeData(file = PATHS.opencode) {
           billing: typeof j.cost === 'number' && j.cost > 0 ? 'gateway' : 'none' }));
       } catch {}
     }
+    for (const [id,{prompt,selected}] of requests) assignModel(prompt, replies.get(id)?.model || selected);
     return { recs: out, prompts, meta: supported ? {} : { warnings: ['缺少会话或消息分段信息，提示词次数不可用'] } };
   });
 }
@@ -463,7 +500,10 @@ function scanDevinData(file = PATHS.devin) {
     // request_id 标识底层 API 调用，副本共用；message_id 是兜底。按 (session, id) 去重。
     // 实测本机朴素求和虚高 2.39x（600.8M → 251.7M）。
     const seen = new Set();
-    const sql = `SELECT session_id,created_at,
+    const columns = new Set(db.prepare('PRAGMA table_info(message_nodes)').all().map(c=>c.name));
+    const graph = columns.has('node_id') && columns.has('parent_node_id');
+    const nodes = new Map(), answers = [];
+    const sql = `SELECT session_id,created_at,${graph ? 'node_id,parent_node_id,' : ''}
       CASE WHEN json_extract(chat_message,'$.role')='user' AND json_extract(chat_message,'$.metadata.is_user_input')=1
         THEN CASE WHEN json_type(chat_message,'$.metadata.extensions."chisel/acp-content-blocks"')='array'
           THEN json_extract(chat_message,'$.metadata.extensions."chisel/acp-content-blocks"')
@@ -481,12 +521,19 @@ function scanDevinData(file = PATHS.devin) {
     for (const n of db.prepare(sql).iterate()) {
       try {
         const j = JSON.parse(n.chat_message);
+        const key = n.session_id + ':' + n.node_id;
+        if (graph) nodes.set(key,{role:j.role, parent:n.parent_node_id && n.session_id + ':' + n.parent_node_id,
+          id:j.message_id, background:['summarizer','compactor'].includes(j.metadata.generation_model)});
         if (j.role === 'user' && j.metadata.is_user_input === 1) {
           notePrompt(prompts, j.message_id, j.metadata.created_at || (typeof n.created_at === 'number' ? n.created_at * 1000 : n.created_at),
             promptChars(JSON.parse(n.user_text || 'null'), 'devin'));
         }
         if ((j.role || 'assistant') !== 'assistant') continue;
         const md = j.metadata;
+        if (graph && md.generation_model && !['adaptive','summarizer','compactor'].includes(md.generation_model)) {
+          const model = md.generation_model.toLowerCase().startsWith('swe-2-') ? 'swe-2' : md.generation_model;
+          answers.push({key, model, t:Date.parse(md.started_generation_at || md.created_at || '') || Infinity});
+        }
         const m = md?.metrics;
         let inTk = m?.input_tokens || 0, outTk = m?.output_tokens || 0,
             crTk = m?.cache_read_tokens || 0, cwTk = m?.cache_creation_tokens || 0;
@@ -507,6 +554,16 @@ function scanDevinData(file = PATHS.devin) {
         out.push(rec({ cli: 'devin', model, t,
           in: inTk, out: outTk, cr: crTk, cw: cwTk, billing: 'plan' }));
       } catch {}
+    }
+    // Follow only direct reply edges and intervening system messages.
+    // The same message can appear in several branches of the session DAG.
+    for (const answer of answers.sort((a,b)=>a.t-b.t)) {
+      let node = nodes.get(nodes.get(answer.key)?.parent);
+      const visited = new Set();
+      while ((node?.role === 'system' || node?.background) && !visited.has(node)) {
+        visited.add(node); node = nodes.get(node.parent);
+      }
+      if (node?.role === 'user') assignModel(prompts.get(node.id), answer.model);
     }
     return { recs: out, prompts: [...prompts.values()] };
   });
@@ -595,7 +652,13 @@ function aggregate(records, rangeMs, submissions = []) {
   }
   const inRange = r => r.t > 0 && (from == null || r.t >= from) && r.t <= now;
   const recs = records.filter(inRange), prompts = submissions.filter(inRange);
-  const by = { cli: {}, model: {}, machine: {}, cm: {} };
+  const by = { cli: Object.create(null), model: Object.create(null), machine: Object.create(null), cm: Object.create(null) };
+  function bucket(group, key) {
+    return group[key] ||= { tokens:0, usd:0, bills:new Set(), clis:new Set(), prompts:0, chars:0 };
+  }
+  function groups(cli,model) {
+    return [bucket(by.cli,cli),bucket(by.model,model),bucket(by.cm[cli] ||= Object.create(null),model)];
+  }
   let tokens = 0, cashAll = 0, listAll = 0, estAll = 0, unpriced = new Set();
   let noneTk = 0, estTk = 0;
   for (const r of recs) {
@@ -608,13 +671,9 @@ function aggregate(records, rangeMs, submissions = []) {
     else if (priced != null) { bill = (r.billing === 'estimate' || hit.kind === 'proxy') ? 'estimate' : 'list'; usd = priced; }
     else if ((r.model || '').toLowerCase().includes('free')) { bill = 'free'; usd = 0; }
     else unpriced.add(r.model);
-    for (const dim of ['cli', 'model', 'machine']) {
-      const k = dim === 'model' ? r.model : r[dim];
-      const b = by[dim][k] ||= { tokens: 0, usd: 0, bills: new Set(), clis: new Set() };
+    for (const b of [...groups(r.cli,r.model), bucket(by.machine,r.machine)]) {
       b.tokens += tk; b.usd += usd; b.bills.add(bill); b.clis.add(r.cli);
     }
-    const mb = (by.cm[r.cli] ||= {})[r.model] ||= { tokens: 0, usd: 0, bills: new Set(), clis: new Set() };
-    mb.tokens += tk; mb.usd += usd; mb.bills.add(bill); mb.clis.add(r.cli);
     if (bill === 'none') noneTk += tk; else if (bill === 'estimate') estTk += tk;
     tokens += tk;
     if (bill === 'gateway') cashAll += usd;
@@ -622,6 +681,7 @@ function aggregate(records, rangeMs, submissions = []) {
     else if (bill === 'estimate') estAll += usd;
   }
   const labelOf = (b) => {
+    if (!b.bills.size) return { bill:'$0', est:false, noprice:false, cost:0 };
     const n = b.usd;
     if (b.bills.has('estimate')) return { bill: '估算 $' + n.toFixed(2), est: true, noprice: false, cost: n };
     if (b.bills.has('list')) return { bill: '标价 $' + n.toFixed(2), est: true, noprice: false, cost: n };
@@ -632,7 +692,7 @@ function aggregate(records, rangeMs, submissions = []) {
   const ser = (o) => Object.entries(o).map(([name, b]) => {
     const lab = labelOf(b);
     return {
-      name, tokens: b.tokens, cost: Math.round(lab.cost * 100) / 100, bill: lab.bill,
+      name, tokens:b.tokens, prompts:b.prompts, chars:b.chars, cost: Math.round(lab.cost * 100) / 100, bill: lab.bill,
       est: lab.est, noprice: lab.noprice, cli: [...b.clis].join('/'),
     };
   }).sort((a, b) => b.tokens - a.tokens);
@@ -664,8 +724,6 @@ function aggregate(records, rangeMs, submissions = []) {
   const list = Math.round(listAll * 100) / 100;
   const est = Math.round(estAll * 100) / 100;
   const worth = Math.round((cash + list + est) * 100) / 100;
-  const byCliModel = {};
-  for (const [cli, models] of Object.entries(by.cm)) byCliModel[cli] = ser(models);
   const emptySeries = () => days.map(d => ({label:d.d,parts:{}}));
   const stacks = emptySeries(), promptStacks = emptySeries(), charStacks = emptySeries();
   const month0 = new Date(firstMonth);
@@ -677,19 +735,18 @@ function aggregate(records, rangeMs, submissions = []) {
     if (series[idx]) series[idx].parts[r.cli] = (series[idx].parts[r.cli] || 0) + value;
   }
   for (const r of recs) addBin(stacks, r, r.in+r.out+r.cr+r.cw);
-  const byCli = ser(by.cli).map(r => ({ ...r, prompts:0, chars:0 }));
-  const agents = new Map(byCli.map(r => [r.name, r]));
   let chars = 0;
   for (const r of prompts) {
-    if (!agents.has(r.cli)) {
-      const row = { name:r.cli, cli:r.cli, tokens:0, prompts:0, chars:0, cost:0, bill:'$0', est:false, noprice:false };
-      byCli.push(row); agents.set(r.cli,row);
+    const size = r.chars || 0;
+    for (const row of groups(r.cli, r.model || '未归属')) {
+      row.prompts++; row.chars += size; row.clis.add(r.cli);
     }
-    const row = agents.get(r.cli), size = r.chars || 0;
-    row.prompts++; row.chars += size; chars += size;
+    chars += size;
     addBin(promptStacks, r, 1);
     addBin(charStacks, r, size);
   }
+  const byCli = ser(by.cli);
+  const byCliModel = Object.fromEntries(Object.entries(by.cm).map(([cli, models]) => [cli, ser(models)]));
   const codexRecs = recs.filter(r => r.cli === 'codex');
   const codex = { tokens:codexRecs.reduce((n,r)=>n+r.in+r.cr+r.cw+r.out,0),
     input:codexRecs.reduce((n,r)=>n+r.in+r.cr+r.cw,0),cached:codexRecs.reduce((n,r)=>n+r.cr,0),

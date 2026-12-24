@@ -26,19 +26,20 @@ function fixture(t, beforeCleanup = async () => {}) {
     CREATE TABLE session(id TEXT,parent_id TEXT); CREATE TABLE part(message_id TEXT,data TEXT);
     INSERT INTO session VALUES('main',NULL),('child','main'); CREATE TABLE event(data BLOB)`);
   const usage = { tokens: { input: 10, output: 4, reasoning: 1, cache: { read: 20, write: 2 } }, modelID: 'test-model', cost: .1 };
-  open.db.prepare('INSERT INTO message(time_created,data) VALUES(?,?)').run(now, JSON.stringify(usage));
+  open.db.prepare('INSERT INTO message(time_created,data) VALUES(?,?)').run(now, JSON.stringify({...usage,parentID:'a'}));
   for (const [id,session,type,synthetic] of [['a','main','text',false],['a','main','file',false],['b','main','text',true],['c','main','compaction',false],['d','child','text',false]]) {
-    if(type!=='file') open.db.prepare('INSERT INTO message VALUES(?,?,?,?)').run(now,JSON.stringify({role:'user',summary:{diffs:['x'.repeat(250000)]}}),id,session);
+    if(type!=='file') open.db.prepare('INSERT INTO message VALUES(?,?,?,?)').run(now,JSON.stringify({role:'user',model:{modelID:'requested'},summary:{diffs:['x'.repeat(250000)]}}),id,session);
     open.db.prepare('INSERT INTO part VALUES(?,?)').run(id,JSON.stringify({type,synthetic,text:'A 你'}));
   }
   open.db.prepare('INSERT INTO part VALUES(?,?)').run('a',JSON.stringify({type:'text',text:'OK!'}));
   open.db.prepare('INSERT INTO message(time_created,data) VALUES(?,?)').run(now, '{"tokens":');
   open.db.exec('INSERT INTO event VALUES(zeroblob(1000000))');
-  devin.db.exec('CREATE TABLE sessions(id TEXT,model TEXT); CREATE TABLE message_nodes(session_id TEXT,chat_message TEXT,created_at TEXT)');
+  devin.db.exec('CREATE TABLE sessions(id TEXT,model TEXT); CREATE TABLE message_nodes(session_id TEXT,chat_message TEXT,created_at TEXT,node_id TEXT,parent_node_id TEXT)');
   devin.db.prepare('INSERT INTO sessions VALUES(?,?)').run('session', 'current-model');
   const message = { role: 'assistant', message_id: 'msg1', metadata: { request_id: 'r1', generation_model: 'swe-2-high',
     started_generation_at: new Date(now).toISOString(), metrics: { input_tokens: 10, output_tokens: 4, cache_read_tokens: 6, cache_creation_tokens: 2 } } };
-  const addDevin = value => devin.db.prepare('INSERT INTO message_nodes VALUES(?,?,?)').run('session', JSON.stringify(value), new Date(now).toISOString());
+  const addDevin = value => devin.db.prepare('INSERT INTO message_nodes VALUES(?,?,?,?,?)').run('session', JSON.stringify(value), new Date(now).toISOString(),
+    value.role+value.message_id,value.role==='assistant' && value.message_id==='msg1'?'useru':null);
   addDevin(message); addDevin(message);
   addDevin({ role: 'assistant', metadata: { request_id: 'r2', num_tokens: 9, generation_model: 'test-model' } });
   addDevin({ ...message, role: 'user' });
@@ -112,6 +113,10 @@ test('API needs no temporary DB space, retains failed sources, and recovers Curs
   assert.equal(stats.tokens, 77); assert.deepEqual(stats.errs, []);
   assert.equal(stats.prompts,4);
   assert.equal(stats.chars,14);
+  assert.equal(stats.byCliModel.devin.find(m=>m.name==='swe-2').chars,3);
+  assert.equal(stats.byCliModel.opencode.find(m=>m.name==='test-model').chars,5);
+  assert.equal(stats.byCliModel.cursor.find(m=>m.name==='test-model').chars,6);
+  assert.equal(stats.byModel.find(m=>m.name==='test-model').prompts,3);
   assert.deepEqual(Object.fromEntries(stats.byCli.map(r=>[r.name,r.chars])),{opencode:5,devin:3,cursor:6});
   assert.deepEqual(Object.fromEntries(stats.byCli.map(r=>[r.name,r.prompts])),{opencode:1,devin:1,cursor:2});
   f.open.db.exec('ALTER TABLE message RENAME TO unavailable');

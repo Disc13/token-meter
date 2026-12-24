@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
-import { notePrompt, promptChars } from './prompts.mjs';
+import { assignModel, notePrompt, promptChars } from './prompts.mjs';
 import * as zlib from 'node:zlib';
 
 const cache = new Map();
@@ -102,7 +102,7 @@ function readSession(file) {
     } else if (type === 'session/end-seed') events.push({ ...base, inherited: data.inherited === true });
     else if (type === 'user/message' && data.source?.kind === 'user') {
       events.push({ ...base, messageId: label(data.id) || label(data.source.rpcId), chars: promptChars(data.content, 'dsh') });
-    } else if (type === 'llm/retry-started') events.push(base);
+    } else if (type === 'llm/retry-started' || type === 'turn/start' || type === 'turn/end') events.push(base);
     else if (type === 'assistant/chunk' && ['usage', 'finish'].includes(data.chunk?.type)) {
       events.push({ ...base, sample: usage(data.chunk.usage), chunk: data.chunk.type }); references.add(event.seq);
     } else if (type === 'assistant/message' || type === 'assistant/attempt') {
@@ -164,6 +164,11 @@ function sessionRecords({ header, events, warnings }, machine, prompts) {
   const cutoff = boundary?.seq ?? -1;
   const states = new Map(), slots = [], seqSlots = new Map(), messageSlots = new Map();
   let route = { model: 'unknown', provider: null }, compactIndex = 0;
+  const pending = [];
+  const resolve = model => {
+    if (!model || model === 'unknown') return;
+    for (const prompt of pending.splice(0)) assignModel(prompt,model);
+  };
   const stepKey = event => Number.isSafeInteger(event.turn) && Number.isSafeInteger(event.step)
     ? `${event.turn}:${event.step}` : `seq:${event.seq}`;
   function slotFor(event) {
@@ -185,10 +190,15 @@ function sessionRecords({ header, events, warnings }, machine, prompts) {
       requestId: key, sessionId: header.id, cost: null, billing: 'list' };
   }
   for (const event of events) {
+    if (event.type === 'turn/start' || event.type === 'turn/end') {
+      resolve(route.model); pending.length = 0;
+      continue;
+    }
     if (event.type === 'user/message') {
       if (!header.delegated && event.seq > cutoff) {
         const id = event.messageId || `${header.id}:${event.seq}`;
-        notePrompt(prompts, id, event.time, event.chars);
+        const prompt = notePrompt(prompts, id, event.time, event.chars);
+        if (prompt) pending.push(prompt);
       }
       continue;
     }
@@ -209,11 +219,15 @@ function sessionRecords({ header, events, warnings }, machine, prompts) {
       continue;
     }
     const slot = slotFor(event);
+    if (event.seq > cutoff && slot.firstSeq > cutoff && event.sample && total(event.sample) > 0) {
+      resolve(event.model || route.model);
+    }
     if (event.sample && event.seq > cutoff && slot.firstSeq > cutoff) slot.record = record(event, event.sample, slot.key);
     if (event.messageId) messageSlots.set(event.messageId, slot);
     seqSlots.set(event.seq, slot);
     if (event.type === 'assistant/message' || (event.type === 'assistant/attempt' && event.finished)) slot.closed = true;
   }
+  resolve(route.model);
   return slots.map(slot => slot.record).filter(r => r && total(r) > 0);
 }
 

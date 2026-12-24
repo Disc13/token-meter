@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 const panel=fs.readFileSync(new URL('./panel.html',import.meta.url),'utf8');
-test('prompt line uses the same bins as tokens, an independent axis and both hover totals',()=>{
+test('two simultaneous lines use common bins, independent axes and both hover totals',()=>{
   const nodes={},data={range:'7d',chartLabel:'近 7 天',tokens:1000000,prompts:3,chars:32,
     charStacks:[{label:'day1',parts:{codex:10}},{label:'day2',parts:{dsh:22}}],
     stacks:[{label:'day1',parts:{codex:1000000}},{label:'day2',parts:{}}],
@@ -11,15 +11,22 @@ test('prompt line uses the same bins as tokens, an independent axis and both hov
   const c=vm.createContext({data,hover:-1,canvas:{setAttribute(){}},$:id=>nodes[id]??={setAttribute(){}},fmt:String,full:String,
     esc:String,colorOf:()=>'',nameOf:String});
   vm.runInContext(panel.slice(panel.indexOf('const sumParts='),panel.indexOf("canvas.addEventListener('mousemove'")),c);
-  c.chartHead();assert.equal(nodes.promptMax.textContent,'2');assert.equal(nodes.promptValue.textContent,'提示词 3 次');
+  c.chartHead();assert.equal(nodes.promptMax.textContent,'2次');assert.equal(nodes.promptValue.textContent,'提示词 3 次');
+  assert.equal(nodes.charMax.textContent,'40字');assert.equal(nodes.charValue.textContent,'32 字');
   assert.equal(nodes.chartValue.textContent,'1000000 tokens');
   c.hover=1;c.chartHead();assert.equal(nodes.chartTitle.textContent,'day2');
   assert.equal(nodes.promptValue.textContent,'提示词 2 次');assert.equal(nodes.chartValue.textContent,'0 tokens');
-  assert.deepEqual(Array.from(c.chartSeries(data),x=>x.value),[1,2]);
+  assert.deepEqual(Array.from(c.chartSeries(data),x=>x.prompts),[1,2]);
   assert.equal(nodes.charValue.textContent,'22 字');
-  vm.runInContext("lineMetric='chars';chartHead()",c);
-  assert.deepEqual(Array.from(c.chartSeries(data),x=>x.value),[10,22]);
-  assert.equal(nodes.promptMax.textContent,'40');assert.equal(nodes.promptValue.textContent,'提示词 2 次');
+  assert.deepEqual(Array.from(c.chartSeries(data),x=>x.chars),[10,22]);
+  assert.doesNotMatch(panel,/lineMetric|selectLine/);
+  const paths=[];
+  Object.assign(c,{window:{devicePixelRatio:1},scale:1,previousChart:[],document:{documentElement:{}},
+    getComputedStyle:()=>({getPropertyValue:key=>key}),ctx:new Proxy({
+      setLineDash(){},stroke(){if(this.lineWidth===1.7)paths.push(this.strokeStyle)}
+    },{get:(obj,key)=>obj[key]??(()=>{})})});
+  Object.assign(c.canvas,{clientWidth:280,clientHeight:102});
+  c.chartDraw();assert.deepEqual(paths,['--fg','--char-ink']);
   for(const n of [0,1,2,3,11,173,2000])assert.ok(c.promptScale(n)>=Math.max(1,n));
 });
 const renderer=panel.match(/async function renderList\(\)\{[\s\S]*?(?=\nfunction listSignature)/)[0];
