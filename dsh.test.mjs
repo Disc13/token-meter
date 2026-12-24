@@ -147,6 +147,20 @@ test('every incomplete frame prefix is excluded; checksummed, empty and skippabl
   assert.equal(total(result), 30); assert.deepEqual(result.meta.warnings, []);
 });
 
+const input = (seq,id,kind='user') => event('user/message',seq,{role:'user',id,source:{kind},content:[{type:'text',text:'private'}]});
+test('dsh counts only direct input, skipping seed history, delegated work and automated context', t => {
+  const f = fixture(t);
+  const main = [head('main'),input(1,'one'),input(2,'one'),input(3,'auto','runtime-context'),input(4,'job','tool-jobs')];
+  f.write('main',main);
+  f.write('mirror',main);
+  f.write('fork',[head('fork',{isSeeded:true}),input(1,'parent'),event('session/end-seed',2,{inherited:true}),input(3,'two')]);
+  f.write('child',[head('child',{delegationDepth:1}),input(1,'delegate')]);
+  const result = scanDsh(f.root);
+  assert.deepEqual(result.prompts.sort(),[at+1,at+3]);
+  assert.deepEqual(result.recs,[]);
+  assert.ok(!JSON.stringify(result).includes('private'));
+});
+
 test('configured dsh source appears in API and panel, fast refresh updates it, read failures preserve the latest result', { timeout: 25000 }, async t => {
   let child;
   const f = fixture(t, async () => { if (child && child.exitCode === null) { const exited = once(child, 'exit'); child.kill(); await exited; } });
@@ -176,10 +190,12 @@ test('configured dsh source appears in API and panel, fast refresh updates it, r
   assert.equal(ui.paths.find(p => p.id === 'dsh').path, f.root);
   assert.match(await (await fetch(base + '/panel')).text(), /dsh:\['DeepSeek Harness'/);
   await new Promise(resolve => setTimeout(resolve, 5200));
-  rows.push(message(2, u(9), 2)); fs.writeFileSync(file, rows.map(v => JSON.stringify(v) + '\n').join(''));
+  rows.push(message(2, u(9), 2),input(3,'first')); fs.writeFileSync(file, rows.map(v => JSON.stringify(v) + '\n').join(''));
   stats = await read(); assert.equal(stats.tokens, 25); assert.equal(stats.sources.dsh.records, 2);
+  assert.equal(stats.prompts,1);assert.equal(stats.byCli[0].prompts,1);
   fs.writeFileSync(file, '{broken\n'); stats = await read(true);
   assert.equal(stats.tokens, 25); assert.equal(stats.sources.dsh.stale, true); assert.match(stats.errs.join(' '), /dsh/);
+  assert.equal(stats.prompts,1);
   fs.writeFileSync(file, rows.map(v => JSON.stringify(v) + '\n').join('')); stats = await read(true);
   assert.equal(stats.tokens, 25); assert.equal(stats.sources.dsh.stale, false); assert.deepEqual(stats.errs, []);
 });

@@ -113,6 +113,19 @@ function* jsonlFiles(dir) {
 }
 const rec = (o) => ({ machine: MACHINE, in: 0, out: 0, cr: 0, cw: 0, cost: null, ...o });
 
+// Keep only the first timestamp of each submission. A request may trigger
+// several model calls, or none at all, so this is separate from usage.
+function notePrompt(map, id, time) {
+  const t = typeof time === 'number' ? time : Date.parse(time);
+  if (id && t > 0 && Number.isFinite(t)) map.set(id, Math.min(map.get(id) ?? Infinity, t));
+}
+function userContent(content) {
+  if (typeof content === 'string') return !!content.trim() && !/^\s*<(?:task-notification|local-command-stdout|local-command-stderr|command-name|system-reminder|teammate-message|send_user_message_question_reply)\b/.test(content);
+  return Array.isArray(content) && !content.some(c => c?.type === 'tool_result') &&
+    content.some(c => ['image','document','input_image','local_image','localImage'].includes(c?.type) ||
+      (['text','input_text'].includes(c?.type) && userContent(c.text)));
+}
+
 // Claude Code 系格式（claude / cmdc）的 jsonl 扫描器。
 // 记录是流式递增快照：同一条 assistant 消息会写多行 usage（output 1→1→279），
 // 跨文件 resume/fork 还会把父会话记录原样抄写。按 message.id:requestId 复合键
@@ -123,16 +136,26 @@ function isWorkflowJournal(f) {
   return f.split(/[\\/]/).includes('subagents');
 }
 function scanClaudeLike(dir, cli, opt) {
+  const prompts = new Map();
   const best = new Map(); // key -> rec（值就地取字段最大）
   for (const f of jsonlFiles(dir)) {
     if (isWorkflowJournal(f)) continue;
+    const child = f.split(/[\\/]/).includes('subagents');
     for (const line of fs.readFileSync(f, 'utf8').split('\n')) {
-      if (!line.includes('"usage"')) continue;
+      if (!line.includes('"usage"') && !line.includes('"user"')) continue;
       try {
         const j = JSON.parse(line);
+        const msg = j.message || j;
+        if (msg.role === 'user' && (j.type === 'user' || j.type === 'message')) {
+          const meta = msg.meta || {};
+          if (child || j.isSidechain || j.agentId || j.isMeta || j.isCompactSummary || j.toolUseResult ||
+              meta.injected || !userContent(msg.content)) continue;
+          if (cli === 'cmdc' && meta.source && !['user','steering','followup'].includes(meta.source)) continue;
+          notePrompt(prompts, meta.messageId || j.promptId || j.uuid || j.id || msg.id, meta.createdAt ?? j.timestamp ?? msg.timestamp);
+          continue;
+        }
         // claude 写 type:'assistant'，cmdc 写 type:'message'，其余类型（user/summary 等）不带 usage
         if (j.type && j.type !== 'assistant' && j.type !== 'message') continue;
-        const msg = j.message || j;
         const u = j.message?.usage || j.usage; if (!u) continue;
         const model = msg.model || j.model || '?'; // cmdc 的 model 在顶层
         if (model === '<synthetic>') continue; // 本地记账条目，不是真实调用
@@ -158,7 +181,7 @@ function scanClaudeLike(dir, cli, opt) {
       } catch {}
     }
   }
-  return [...best.values()];
+  return { recs: [...best.values()], prompts: [...prompts.values()] };
 }
 function scanCmdc() {
   // costUsd 是 CLI 本地 estimateSessionCostUsd，不是账单，忽略
@@ -261,18 +284,25 @@ function codexSessionMeta(p) {
     isSubagent: !!src?.subagent || ts === 'subagent' || ts === 'guardian_review',
   };
 }
-// 仅缓存用量/模型/谱系事件，文件未变时不重复读取整个对话。
+// 用户输入仅缓存计数需要的标识和时间，文件未变时不重复读取整个对话。
 const codexFilesCache = new Map();
 function codexEvents(f) {
   const stat = fs.statSync(f), prev = codexFilesCache.get(f);
   if (prev && prev.size === stat.size && prev.mtime === stat.mtimeMs) return prev.events;
   const events = [];
   for (const line of fs.readFileSync(f, 'utf8').split('\n')) {
-    if (!/token_usage_record|token_count|turn_context|session_meta|model\/rerouted/.test(line)) continue;
+    if (!/token_usage_record|token_count|turn_context|session_meta|model\/rerouted|"UserMessage"|"user_message"/.test(line)) continue;
     try {
       const j = JSON.parse(line), p = j.payload || {};
       if (j.type === 'session_meta') {
         if (!events.some(e => e.type === 'session_meta')) events.push({type:j.type, timestamp:j.timestamp, ordinal:j.ordinal, payload:p});
+      } else if (j.type === 'event_msg' && (p.type === 'user_message' ||
+                 (p.type === 'item_completed' && p.item?.type === 'UserMessage'))) {
+        const modern = p.type === 'item_completed';
+        if (modern ? userContent(p.item.content) : userContent(p.message) || p.images?.length || p.local_images?.length) {
+          events.push({type:'prompt', modern, timestamp:j.timestamp, ordinal:j.ordinal,
+            thread:p.thread_id, turn:p.turn_id, id:p.item?.id || p.message_id});
+        }
       } else if (j.type === 'turn_context') {
         events.push({...j, payload:{model:p.model, service_tier:p.service_tier}});
       } else if (j.type === 'token_usage_record' || p.type === 'token_count' || p.type === 'model/rerouted') events.push(j);
@@ -282,7 +312,8 @@ function codexEvents(f) {
   return events;
 }
 const vecKey = v => v ? [v.i,v.ca,v.o,v.r,v.cw || 0].join(':') : '';
-function scanCodex(files = codexRolloutFiles()) {
+function scanCodexData(files = codexRolloutFiles()) {
+  const prompts = new Map();
   const out = [], exact = new Map(), visited = new Set();
   const sessions = new Map();
   const items = files.map(f => {
@@ -317,6 +348,19 @@ function scanCodex(files = codexRolloutFiles()) {
     const parent = item.meta?.forkedFromId && sessions.get(item.meta.forkedFromId);
     if (parent) processFile(parent);
     const base = forkBaseline(item);
+    if (!item.meta?.isSubagent) {
+      // Modern logs can also replay the same prompt as a legacy user_message.
+      const inputs = item.events.filter(e => e.type === 'prompt' &&
+        (!e.thread || !item.meta?.ownId || e.thread === item.meta.ownId) &&
+        !(item.meta?.forkedFromId && !e.thread && Date.parse(e.timestamp) < Date.parse(item.meta.timestamp)));
+      const modern = inputs.filter(e => e.modern);
+      const modernTurns = new Set(modern.map(e => e.turn).filter(Boolean));
+      const modernTimes = new Set(modern.map(e => e.timestamp));
+      for (const e of inputs) {
+        if (!e.modern && (modernTurns.has(e.turn) || (!e.turn && modernTimes.has(e.timestamp)))) continue;
+        notePrompt(prompts, e.id || [item.meta?.ownId || item.f,e.turn,e.ordinal ?? e.timestamp].join(':'), e.timestamp);
+      }
+    }
     const st = { model:'', serviceTier:null, peak:{...vZero,...base}, peakTotal:base ? vTotal(base) : 0,
       prevTotal:null, maxTotal:{...vZero} };
     const snapshots = new Set(item.events.filter(e => e.type === 'token_usage_record')
@@ -358,18 +402,32 @@ function scanCodex(files = codexRolloutFiles()) {
   for (const item of items) processFile(item);
   const active = new Set(files);
   for (const f of codexFilesCache.keys()) if (!active.has(f)) codexFilesCache.delete(f);
-  return out.concat([...exact.values()]);
+  return { recs: out.concat([...exact.values()]), prompts: [...prompts.values()] };
 }
+function scanCodex(files) { return scanCodexData(files).recs; }
 
 function scanClaude() {
   return scanClaudeLike(PATHS.claude, 'claude', { inputIncludesCache: false, billing: 'list' });
 }
 
-function scanOpencode(file = PATHS.opencode) {
+function scanOpencodeData(file = PATHS.opencode) {
   // 用 message 表而不是 session 表：session 的 token 是累计值，
   // 长期会话会把历史用量都算到创建日；message.data 里有逐条 tokens/cost/modelID
   return readDatabase(file, db => {
     const out = [];
+    // Use the part.message_id index only for top-level user messages. Skip
+    // synthetic continuations and compaction without returning any text.
+    const columns = table => new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name));
+    const parts = columns('part'), sessions = columns('session'), messages = columns('message');
+    const supported = parts.has('message_id') && parts.has('data') && sessions.has('parent_id') &&
+      sessions.has('id') && messages.has('session_id') && messages.has('id');
+    const prompts = supported ? db.prepare(`
+      SELECT coalesce(json_extract(m.data,'$.time.created'),m.time_created) AS t
+      FROM message m JOIN session s ON s.id=m.session_id
+      WHERE s.parent_id IS NULL AND CASE WHEN json_valid(m.data) THEN json_extract(m.data,'$.role')='user' END
+      AND EXISTS (SELECT 1 FROM part p WHERE p.message_id=m.id AND CASE WHEN json_valid(p.data) THEN
+        json_extract(p.data,'$.type') IN ('text','file','subtask') AND NOT coalesce(json_extract(p.data,'$.synthetic'),0) END)
+    `).all().map(row => row.t) : [];
     // Return only usage fields, not user messages' potentially huge diff patches.
     const sql = `SELECT time_created, json_object(
       'tokens',json_extract(data,'$.tokens'),'modelID',json_extract(data,'$.modelID'),
@@ -387,13 +445,14 @@ function scanOpencode(file = PATHS.opencode) {
           billing: typeof j.cost === 'number' && j.cost > 0 ? 'gateway' : 'none' }));
       } catch {}
     }
-    return out;
+    return { recs: out, prompts, meta: supported ? {} : { warnings: ['缺少会话或消息分段信息，提示词次数不可用'] } };
   });
 }
+function scanOpencode(file) { return scanOpencodeData(file)?.recs ?? null; }
 
-function scanDevin(file = PATHS.devin) {
+function scanDevinData(file = PATHS.devin) {
   return readDatabase(file, db => {
-    const out = [];
+    const out = [], prompts = new Map();
     const models = {};
     for (const s of db.prepare('select id, model from sessions').iterate()) models[s.id] = s.model;
     // message_nodes 是 DAG 不是日志：每回合把整条对话链重新物化，同一条消息存 2~7 份。
@@ -403,6 +462,7 @@ function scanDevin(file = PATHS.devin) {
     const sql = `SELECT session_id,created_at,json_object(
       'role',json_extract(chat_message,'$.role'),'message_id',json_extract(chat_message,'$.message_id'),
       'metadata',json_object('metrics',json_extract(chat_message,'$.metadata.metrics'),
+        'is_user_input',json_extract(chat_message,'$.metadata.is_user_input'),
         'num_tokens',json_extract(chat_message,'$.metadata.num_tokens'),
         'request_id',json_extract(chat_message,'$.metadata.request_id'),
         'generation_model',json_extract(chat_message,'$.metadata.generation_model'),
@@ -412,6 +472,9 @@ function scanDevin(file = PATHS.devin) {
     for (const n of db.prepare(sql).iterate()) {
       try {
         const j = JSON.parse(n.chat_message);
+        if (j.role === 'user' && j.metadata.is_user_input === 1) {
+          notePrompt(prompts, j.message_id, j.metadata.created_at || (typeof n.created_at === 'number' ? n.created_at * 1000 : n.created_at));
+        }
         if ((j.role || 'assistant') !== 'assistant') continue;
         const md = j.metadata;
         const m = md?.metrics;
@@ -435,9 +498,10 @@ function scanDevin(file = PATHS.devin) {
           in: inTk, out: outTk, cr: crTk, cw: cwTk, billing: 'plan' }));
       } catch {}
     }
-    return out;
+    return { recs: out, prompts: [...prompts.values()] };
   });
 }
+function scanDevin(file) { return scanDevinData(file)?.recs ?? null; }
 
 // Cursor 的 bubble.tokenCount 全是 0。估算按两步：
 // 1. 汉字按 1 token、其余按 4 字符 1 token，计入正文、思考和工具结果
@@ -466,9 +530,10 @@ function startCursorScan() {
   cache.sources.cursor = {...cache.sources.cursor,pending:true};
   let timedOut = false;
   const kill = setTimeout(() => { timedOut = true; void worker.terminate(); }, 300000);
-  worker.on('message', (recs) => {
+  worker.on('message', ({ recs, prompts }) => {
     if (cursorWorker !== worker || timedOut) return;
     cache.records = cache.records.filter(r => r.cli !== 'cursor').concat(recs);
+    cache.prompts = cache.prompts.filter(r => r.cli !== 'cursor').concat(prompts.map(t => ({cli:'cursor', t})));
     if (cursorEstimateError) cache.errs = cache.errs.filter(e => e !== cursorEstimateError);
     cursorEstimateError = null;
     cache.sources.cursor = { ...cache.sources.cursor, estRecords: recs.length, pending: false,
@@ -499,14 +564,14 @@ function scanCursor(file = PATHS.cursor ? PATHS.cursorTracking : null) {
 }
 
 const SOURCES = [
-  ['cmdc', scanCmdc], ['codex', scanCodex], ['dsh', () => scanDsh(PATHS.dsh, MACHINE)], ['claude', scanClaude],
-  ['opencode', scanOpencode], ['devin', scanDevin], ['cursor', scanCursor],
+  ['cmdc', scanCmdc], ['codex', scanCodexData], ['dsh', () => scanDsh(PATHS.dsh, MACHINE)], ['claude', scanClaude],
+  ['opencode', scanOpencodeData], ['devin', scanDevinData], ['cursor', scanCursor],
 ];
 
 const scanAll = createSourceScanner(SOURCES);
 
 // ---------- 聚合 ----------
-function aggregate(records, rangeMs) {
+function aggregate(records, rangeMs, submissions = []) {
   const now = Date.now();
   // 「今日」按本地自然日，和下面的 0–23 时同一窗口。滚动 24 小时会把昨天夜里算进总数、却画不进任何一根柱。
   let from = null;
@@ -518,7 +583,10 @@ function aggregate(records, rangeMs) {
     d0.setDate(d0.getDate() - Math.round(rangeMs / 864e5) + 1);
     from = d0.getTime();
   }
-  const recs = records.filter(r => r.t && (from == null || r.t >= from) && r.t <= now);
+  const inRange = r => r.t > 0 && (from == null || r.t >= from) && r.t <= now;
+  const recs = records.filter(inRange), prompts = submissions.filter(inRange);
+  const promptCounts = new Map();
+  for (const {cli} of prompts) promptCounts.set(cli, (promptCounts.get(cli) || 0) + 1);
   const by = { cli: {}, model: {}, machine: {}, cm: {} };
   let tokens = 0, cashAll = 0, listAll = 0, estAll = 0, unpriced = new Set();
   let noneTk = 0, estTk = 0;
@@ -563,6 +631,7 @@ function aggregate(records, rangeMs) {
   // 图表粒度跟时间范围联动：今日→按小时，7/30天→按天，全部→按月
   const days = [];
   const tk = (s, e) => recs.reduce((sum, r) => sum + (r.t >= s && r.t < e ? r.in + r.out + r.cr + r.cw : 0), 0);
+  const firstMonth = prompts.reduce((min,r) => Math.min(min,r.t), recs.reduce((min,r) => Math.min(min,r.t),now));
   if (rangeMs === 864e5) {
     const d0 = new Date(); d0.setHours(0, 0, 0, 0);
     for (let h = 0; h < 24; h++) days.push({ d: `${h}时`, t: tk(d0.getTime() + h * 36e5, d0.getTime() + (h + 1) * 36e5) });
@@ -574,8 +643,7 @@ function aggregate(records, rangeMs) {
       days.push({ d: `${d0.getMonth() + 1}/${d0.getDate()}`, t: tk(s, s + 864e5) });
     }
   } else {
-    const min = recs.length ? Math.min(...recs.map(r => r.t)) : now;
-    const cur = new Date(new Date(min).getFullYear(), new Date(min).getMonth(), 1);
+    const cur = new Date(new Date(firstMonth).getFullYear(), new Date(firstMonth).getMonth(), 1);
     while (cur.getTime() <= now) {
       const s = cur.getTime();
       const label = `${cur.getFullYear()}/${cur.getMonth() + 1}`;
@@ -590,17 +658,20 @@ function aggregate(records, rangeMs) {
   const worth = Math.round((cash + list + est) * 100) / 100;
   const byCliModel = {};
   for (const [cli, models] of Object.entries(by.cm)) byCliModel[cli] = ser(models);
-  // 近 14 天按 CLI 堆叠：固定窗口，不随所选时间范围变化（/panel 的趋势图用）。
-  // 小窗也使用同一范围/粒度，柱子合计必须等于上方总量。
-  const stacks = days.map(d => ({label:d.d,parts:{}}));
-  const firstMonth = recs.reduce((min,r) => Math.min(min,r.t),now);
+  const stacks = days.map(d => ({label:d.d,parts:{}})), promptStacks = days.map(d => ({label:d.d,parts:{}}));
   const month0 = new Date(firstMonth);
-  for (const r of recs) {
+  function addBin(series, r, value) {
     const d = new Date(r.t);
     const idx = rangeMs === 864e5 ? d.getHours() : rangeMs != null ?
       Math.round((new Date(d.getFullYear(),d.getMonth(),d.getDate()).getTime() - from)/864e5) :
       (d.getFullYear()-month0.getFullYear())*12+d.getMonth()-month0.getMonth();
-    if (stacks[idx]) stacks[idx].parts[r.cli] = (stacks[idx].parts[r.cli] || 0)+r.in+r.out+r.cr+r.cw;
+    if (series[idx]) series[idx].parts[r.cli] = (series[idx].parts[r.cli] || 0) + value;
+  }
+  for (const r of recs) addBin(stacks, r, r.in+r.out+r.cr+r.cw);
+  for (const r of prompts) addBin(promptStacks, r, 1);
+  const byCli = ser(by.cli).map(r => ({ ...r, prompts: promptCounts.get(r.name) || 0 }));
+  for (const [name, count] of promptCounts) {
+    if (!by.cli[name]) byCli.push({ name, cli:name, tokens:0, prompts:count, cost:0, bill:'$0', est:false, noprice:false });
   }
   const codexRecs = recs.filter(r => r.cli === 'codex');
   const codex = { tokens:codexRecs.reduce((n,r)=>n+r.in+r.cr+r.cw+r.out,0),
@@ -613,19 +684,20 @@ function aggregate(records, rangeMs) {
     moneyNote: `标价 $${list.toFixed(2)} · 估算 $${est.toFixed(2)} · 网关 $${cash.toFixed(2)}`,
     pricedPct: tokens ? Math.round((tokens - noneTk) / tokens * 100) : 0,
     estPct: tokens ? Math.round(estTk / tokens * 100) : 0,
-    byCli: ser(by.cli), byModel: ser(by.model), byMachine: ser(by.machine), byCliModel,
+    prompts: prompts.length, promptStacks, byCli, byModel: ser(by.model), byMachine: ser(by.machine), byCliModel,
     days, stacks, chartLabel, codex, unpriced: [...unpriced],
   };
 }
 
 // ---------- HTTP ----------
-let cache = { at: 0, records: [], errs: [], sources: {}, ms: 0 };
+let cache = { at: 0, records: [], prompts: [], errs: [], sources: {}, ms: 0 };
 function refresh(force = false) {
   const s = scanAll();
   const cursorAt = cache.cursorAt || 0, cursorAttemptAt = cache.cursorAttemptAt || 0;
   const estimate = Object.fromEntries(Object.entries(cache.sources.cursor || {})
     .filter(([key]) => ['estRecords','pending','estimateStale','estimateError','estimateLastSuccessAt'].includes(key)));
   cache = { at: Date.now(), ...s, cursorAt, cursorAttemptAt,
+    prompts: cache.prompts.filter(r => r.cli === 'cursor').concat(s.prompts),
     records: cache.records.filter(r => r.cli === 'cursor').concat(s.records) };
   cache.sources.cursor = { ...cache.sources.cursor, ...estimate };
   if (cursorEstimateError) cache.errs.push(cursorEstimateError);
@@ -640,7 +712,9 @@ function refreshFastSource(name, scan) {
     const records = Array.isArray(value) ? value : value.recs;
     const meta = { ...(value.meta || {}), records: records.length, available: true, lastSuccessAt: Date.now(), stale: false };
     cache.records = cache.records.filter(r => r.cli !== name).concat(records);
-    scanAll.remember(name, records, meta);
+    const prompts = value.prompts || [];
+    cache.prompts = cache.prompts.filter(r => r.cli !== name).concat(prompts.map(t => ({cli:name, t})));
+    scanAll.remember(name, records, meta, prompts);
     cache.sources[name] = meta;
     cache.errs = cache.errs.filter(e => !e.startsWith(name + ': '));
     for (const warning of meta.warnings || []) cache.errs.push(`${name}: ${warning}`);
@@ -651,10 +725,10 @@ function refreshFastSource(name, scan) {
   }
 }
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-export { scanCodex, codexAdvance, usageVec, aggregate, rateFor, listUsd, scanAll, scanOpencode, scanDevin, scanCursor };
+export { scanCodex, scanCodexData, scanClaudeLike, codexAdvance, usageVec, aggregate, rateFor, listUsd, scanAll, scanOpencode, scanDevin, scanCursor };
 if (isMain && process.argv.includes('--audit')) {
   const s = scanAll();
-  const cursorRecs = await new Promise((resolve, reject) => {
+  const {recs: cursorRecs, prompts: cursorPrompts} = await new Promise((resolve, reject) => {
     const w = new Worker(CURSOR_WORKER, { workerData: { machine: MACHINE,
       path: PATHS.cursor && fs.existsSync(PATHS.cursor) ? PATHS.cursor : null } });
     let done = false;
@@ -663,9 +737,9 @@ if (isMain && process.argv.includes('--audit')) {
     w.on('error', (e) => { done = true; clearTimeout(kill); reject(e); });
     w.on('exit', () => { if (!done) { clearTimeout(kill); reject(new Error('cursor scan exited without results')); } });
   });
-  const a = aggregate(s.records.concat(cursorRecs), null);
+  const a = aggregate(s.records.concat(cursorRecs), null, s.prompts.concat(cursorPrompts.map(t => ({ cli:'cursor', t }))));
   console.log(JSON.stringify({
-    tokens: a.tokens, worth: a.cost, list: a.list, est: a.est, cash: a.cash,
+    tokens: a.tokens, prompts: a.prompts, worth: a.cost, list: a.list, est: a.est, cash: a.cash,
     cursorRecords: cursorRecs.length, byCli: a.byCli, byModel: a.byModel, errs: s.errs, unpriced: a.unpriced,
   }, null, 2));
   process.exit(0);
@@ -681,13 +755,13 @@ if (isMain) http.createServer((req, res) => {
   if (u.pathname === '/api') {
     if (u.searchParams.get('refresh') || Date.now()-cache.at > 60000) refresh(!!u.searchParams.get('refresh'));
     else if (Date.now()-(cache.fastAt || cache.at) > 5000) {
-      refreshFastSource('codex', scanCodex);
+      refreshFastSource('codex', scanCodexData);
       refreshFastSource('dsh', () => scanDsh(PATHS.dsh, MACHINE));
       cache.fastAt = Date.now();
     }
     const range = u.searchParams.get('range') || 'day';
     if (!(range in RANGE)) { res.writeHead(400,{'content-type':'application/json'}); res.end('{"error":"invalid range"}'); return; }
-    const a = aggregate(cache.records, RANGE[range]);
+    const a = aggregate(cache.records, RANGE[range], cache.prompts);
     res.setHeader('content-type', 'application/json; charset=utf-8');
     res.setHeader('cache-control','no-store');
     res.end(JSON.stringify({ ...a, range, rangeLabel: RANGE_LABEL[range], scanMs: cache.ms, at: Math.max(cache.at,cache.fastAt||0), errs: cache.errs, machine: MACHINE, sources: cache.sources }));

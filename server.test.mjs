@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {scanCodex,aggregate,listUsd,rateFor,codexAdvance} from './server.mjs';
+import {scanCodex,scanCodexData,scanClaudeLike,aggregate,listUsd,rateFor,codexAdvance} from './server.mjs';
 
 const vec=(i,c,o,r=0,w=0)=>({input_tokens:i,cached_input_tokens:c,output_tokens:o,reasoning_output_tokens:r,cache_write_input_tokens:w,total_tokens:i+o});
 const at='2026-10-06T02:00:00Z';
@@ -14,6 +14,43 @@ const usage=(id,thread,v,total,n=3)=>event('token_usage_record',{response_id:id,
 const count=(total,last,n=4)=>event('event_msg',{type:'token_count',info:{total_token_usage:total,last_token_usage:last}},n);
 function fixture(t,files){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'token-meter-test-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));return files.map((events,i)=>{const f=path.join(dir,'rollout-'+i+'.jsonl');fs.writeFileSync(f,events.map(e=>JSON.stringify(e)).join('\n')+'\n');return f})}
 const total=r=>r.reduce((n,x)=>n+x.in+x.cr+x.cw+x.out,0);
+
+test('Codex counts direct submissions once across legacy events, mirrors and subagents',t=>{
+ const input=(id,thread_id='root',text='repeat')=>event('event_msg',{type:'item_completed',thread_id,turn_id:'t',item:{type:'UserMessage',id,content:[{type:'text',text}]}});
+ const old=event('event_msg',{type:'user_message',message:'repeat',turn_id:'t'});
+ const rows=[meta('root'),input('a'),old,input('b'),input('auto','root','<send_user_message_question_reply>'),input('parent','other')];
+ const result=scanCodexData(fixture(t,[rows,rows,[meta('legacy'),old],[event('session_meta',{id:'child',source:{subagent:{}}}),input('c','child')]]));
+ assert.equal(result.prompts.length,3);assert.equal(result.recs.length,0);
+ assert.ok(!JSON.stringify(result).includes('repeat'));
+});
+test('upgraded Codex logs retain earlier unthreaded prompts without double counting simultaneous mirrors',t=>{
+ const first=event('event_msg',{type:'user_message',message:'repeat'},1,'2026-10-05T00:00:00Z');
+ const mirror=event('event_msg',{type:'user_message',message:'repeat'},2);
+ const modern=event('event_msg',{type:'item_completed',turn_id:'turn',item:{type:'UserMessage',id:'b',content:[{type:'text',text:'repeat'}]}},3);
+ const result=scanCodexData(fixture(t,[[meta('a'),first,mirror,modern]]));
+ assert.deepEqual(result.prompts,[Date.parse(first.timestamp),Date.parse(at)]);
+});
+test('Claude and cmdc exclude tool results, injected records and replayed IDs',t=>{
+ const msg={type:'user',uuid:'a',timestamp:at,message:{role:'user',content:'repeat'}};
+ const files=fixture(t,[[msg,msg,{...msg,uuid:'b',isMeta:true},{...msg,uuid:'c',isSidechain:true},
+  {...msg,uuid:'d',message:{role:'user',content:[{type:'tool_result'}]}}]]);
+ assert.deepEqual(scanClaudeLike(path.dirname(files[0]),'claude',{}).prompts,[Date.parse(at)]);
+ const cmd=(id,messageId,injected=false)=>({type:'message',id,timestamp:at,message:{role:'user',content:[{type:'text',text:'repeat'}],meta:{source:'steering',messageId,injected}}});
+ const f=fixture(t,[[cmd(1,'x'),cmd(2,'x'),cmd(3,'y'),cmd(4,'z',true)]]);
+ assert.equal(scanClaudeLike(path.dirname(f[0]),'cmdc',{}).prompts.length,2);
+});
+test('prompt-only hours and months stay independent of token requests, prices and model totals',()=>{
+ const now=Date.now(),past=new Date(now);past.setDate(past.getDate()-45);
+ const inputs=[now,now,past.getTime(),now+864e5].map(t=>({t,cli:'dsh'}));
+ const recs=[{cli:'codex',machine:'pc',model:'gpt-6.1-sol',t:now,in:2,out:3,cr:0,cw:0}];
+ for(const range of [864e5,7*864e5,30*864e5,null]){
+  const a=aggregate(recs,range,inputs);
+  assert.equal(a.tokens,5);assert.equal(a.codex.requests,1);assert.equal(a.byModel.length,1);
+  assert.equal(a.prompts,range==null?3:2);assert.equal(a.byCli.find(r=>r.name==='dsh').prompts,a.prompts);
+  assert.equal(a.promptStacks.reduce((n,b)=>n+(b.parts.dsh||0),0),a.prompts);
+  assert.deepEqual(a.promptStacks.map(b=>b.label),a.stacks.map(b=>b.label));
+ }
+});
 
 test('Desktop 精确记录与重复 token_count 只计一次，缓存/推理是子集',t=>{
  const v=vec(100,60,20,5,10),files=fixture(t,[[meta('a'),context('gpt-6.1-sol'),usage('r1','a',v,v),count(v,v),count(v,v,5)]]);

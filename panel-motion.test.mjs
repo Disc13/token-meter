@@ -3,6 +3,20 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 const panel=fs.readFileSync(new URL('./panel.html',import.meta.url),'utf8');
+test('prompt line uses the same bins as tokens, an independent axis and both hover totals',()=>{
+  const nodes={},data={range:'7d',chartLabel:'近 7 天',tokens:1000000,prompts:3,
+    stacks:[{label:'day1',parts:{codex:1000000}},{label:'day2',parts:{}}],
+    promptStacks:[{label:'day1',parts:{codex:1}},{label:'day2',parts:{dsh:2}}]};
+  const c=vm.createContext({data,hover:-1,canvas:{setAttribute(){}},$:id=>nodes[id]??={},fmt:String,full:String,
+    esc:String,colorOf:()=>'',nameOf:String});
+  vm.runInContext(panel.slice(panel.indexOf('const sumParts='),panel.indexOf("canvas.addEventListener('mousemove'")),c);
+  c.chartHead();assert.equal(nodes.promptMax.textContent,'2');assert.equal(nodes.promptValue.textContent,'提示词 3 次');
+  assert.equal(nodes.chartValue.textContent,'1000000 tokens');
+  c.hover=1;c.chartHead();assert.equal(nodes.chartTitle.textContent,'day2');
+  assert.equal(nodes.promptValue.textContent,'提示词 2 次');assert.equal(nodes.chartValue.textContent,'0 tokens');
+  assert.deepEqual(Array.from(c.chartSeries(data),x=>x.prompts),[1,2]);
+  for(const n of [0,1,2,3,11,173,2000])assert.ok(c.promptScale(n)>=Math.max(1,n));
+});
 const renderer=panel.match(/async function renderList\(\)\{[\s\S]*?(?=\nfunction listSignature)/)[0];
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 function fixture(keys=['cli:codex','cli:claude'],reduced=false){

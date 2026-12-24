@@ -17,9 +17,9 @@ function blob(v) {
   if (typeof v === 'string') return v;
   try { return JSON.stringify(v); } catch { return ''; }
 }
-export function scanCursorEstimate(p, machine) {
-  const out = [];
-  if (!p) return out;
+export function scanCursorData(p, machine) {
+  const out = [], prompts = new Map();
+  if (!p) return { recs: out, prompts: [] };
   if (!fs.existsSync(p)) throw new Error('数据库文件暂时不可用');
   const convModel = new Map();
   for (const page of readKeyPages(p, 'composerData:', 'composerData;')) for (const r of page) {
@@ -34,8 +34,14 @@ export function scanCursorEstimate(p, machine) {
   for (const page of readKeyPages(p, 'bubbleId:', 'bubbleId;')) for (const r of page) {
     try {
       const v = Buffer.isBuffer(r.value) ? r.value.toString() : (r.value instanceof Uint8Array ? Buffer.from(r.value).toString() : r.value);
-      if (typeof v !== 'string' || !v.includes('tokenCount')) continue;
+      if (typeof v !== 'string') continue;
       const j = JSON.parse(v);
+      const user = j.type === 'user' || j.type === 1;
+      if (user && !j.isSynthetic && !j.isToolResult && ((typeof j.text === 'string' && j.text.trim()) || j.richText || j.images?.length || j.attachedCodeChunks?.length)) {
+        const t = Date.parse(j.createdAt), id = j.bubbleId || r.key;
+        if (t > 0) prompts.set(id, Math.min(prompts.get(id) ?? Infinity, t));
+      }
+      if (!v.includes('tokenCount')) continue;
       const text = (j.text || '') + (j.richText || '') + (typeof j.thinking === 'string' ? j.thinking : '')
         + blob(j.allThinkingBlocks) + blob(j.toolResults) + blob(j.attachedCodeChunks);
       const tok = estTok(text);
@@ -45,7 +51,7 @@ export function scanCursorEstimate(p, machine) {
       const arr = groups.get(conv) || [];
       arr.push({
         t: Date.parse(j.createdAt || 0) || 0,
-        user: j.type === 'user' || j.type === 1,
+        user,
         tok,
         model: (j.modelInfo && j.modelInfo.modelName) || '',
       });
@@ -75,6 +81,7 @@ export function scanCursorEstimate(p, machine) {
     }
     flush();
   }
-  return out;
+  return { recs: out, prompts: [...prompts.values()] };
 }
-if (parentPort) parentPort.postMessage(scanCursorEstimate(workerData.path, workerData.machine));
+export function scanCursorEstimate(p, machine) { return scanCursorData(p, machine).recs; }
+if (parentPort) parentPort.postMessage(scanCursorData(workerData.path, workerData.machine));

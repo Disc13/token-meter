@@ -3,7 +3,7 @@
 export function createSourceScanner(entries) {
   const previous = new Map();
   function scanSources() {
-    const started = performance.now(), records = [], errs = [], sources = {};
+    const started = performance.now(), records = [], prompts = [], errs = [], sources = {};
     for (const [name, scan] of entries) {
       const last = previous.get(name);
       try {
@@ -12,7 +12,7 @@ export function createSourceScanner(entries) {
         const recs = value === null ? [] : Array.isArray(value) ? value : value.recs;
         const meta = { records: recs.length, ...(value?.meta || {}), available: value !== null,
           lastSuccessAt: value === null ? null : Date.now(), stale: false };
-        previous.set(name, { recs, meta, available: value !== null });
+        previous.set(name, { recs, prompts: value?.prompts || [], meta, available: value !== null });
         for (const record of recs) records.push(record);
         sources[name] = meta;
         for (const warning of meta.warnings || []) errs.push(`${name}: ${warning}`);
@@ -22,12 +22,13 @@ export function createSourceScanner(entries) {
         sources[name] = { ...(last?.meta || { records: 0, lastSuccessAt: null }),
           stale: !!last?.available, error: error.message };
       }
+      for (const t of previous.get(name)?.prompts || []) prompts.push({ cli: name, t });
     }
-    return { records, errs, sources, ms: Math.round(performance.now() - started) };
+    return { records, prompts, errs, sources, ms: Math.round(performance.now() - started) };
   }
   // Fast-refresh sources must share their newest successful result with the
   // fallback used by the next full scan.
-  scanSources.remember = (name, recs, meta = {}) => previous.set(name, { recs, available: true,
+  scanSources.remember = (name, recs, meta = {}, prompts = []) => previous.set(name, { recs, prompts, available: true,
     meta: { ...(previous.get(name)?.meta || {}), ...meta, records: recs.length,
       available: true, lastSuccessAt: Date.now(), stale: false } });
   return scanSources;

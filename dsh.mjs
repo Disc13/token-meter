@@ -92,14 +92,16 @@ function readSession(file) {
     let event;
     try { event = JSON.parse(text); }
     catch { warnings.push(tail ? '会话末行尚未完整写入，暂不统计' : `会话含无效 JSON 行（第 ${lineNumber} 行）`); return; }
-    if (event.type === 'session') { header ||= { id: event.id, version: event.version ?? 0, isSeeded: event.isSeeded }; return; }
+    if (event.type === 'session') { header ||= { id: event.id, version: event.version ?? 0, isSeeded: event.isSeeded, delegated: event.delegationDepth > 0 }; return; }
     const data = event.data || {}, type = event.type;
     const base = { type, seq: event.seq, time: event.time, turn: data.turn, step: data.step };
     if (type === 'request/context' || type === 'request/header') {
       const route = type === 'request/context' ? data : data.header?.config || {};
       events.push({ ...base, model: label(route.model), provider: label(route.provider) });
     } else if (type === 'session/end-seed') events.push({ ...base, inherited: data.inherited === true });
-    else if (type === 'llm/retry-started') events.push(base);
+    else if (type === 'user/message' && data.source?.kind === 'user') {
+      events.push({ ...base, messageId: label(data.id) || label(data.source.rpcId) });
+    } else if (type === 'llm/retry-started') events.push(base);
     else if (type === 'assistant/chunk' && ['usage', 'finish'].includes(data.chunk?.type)) {
       events.push({ ...base, sample: usage(data.chunk.usage), chunk: data.chunk.type }); references.add(event.seq);
     } else if (type === 'assistant/message' || type === 'assistant/attempt') {
@@ -152,7 +154,7 @@ function readSession(file) {
   return value;
 }
 
-function sessionRecords({ header, events, warnings }, machine) {
+function sessionRecords({ header, events, warnings }, machine, prompts) {
   const boundary = events.filter(e => e.type === 'session/end-seed' && e.inherited).at(-1);
   if (header.isSeeded && !boundary) {
     warnings.push('分叉会话的继承边界尚未完整写入，暂不计入');
@@ -182,6 +184,14 @@ function sessionRecords({ header, events, warnings }, machine) {
       requestId: key, sessionId: header.id, cost: null, billing: 'list' };
   }
   for (const event of events) {
+    if (event.type === 'user/message') {
+      if (!header.delegated && event.seq > cutoff) {
+        const id = event.messageId || `${header.id}:${event.seq}`;
+        const t = typeof event.time === 'number' ? event.time : Date.parse(event.time);
+        if (t > 0) prompts.set(id, Math.min(prompts.get(id) ?? Infinity, t));
+      }
+      continue;
+    }
     if (event.type === 'request/context' || event.type === 'request/header') {
       route = { model: event.model || route.model, provider: event.provider || route.provider }; continue;
     }
@@ -210,17 +220,17 @@ function sessionRecords({ header, events, warnings }, machine) {
 export function scanDsh(root, machine = os.hostname()) {
   const sessions = root && path.join(root, 'sessions');
   if (!sessions || !fs.existsSync(sessions)) return null;
-  const files = sessionFiles(root), active = new Set(files), best = new Map(), warnings = new Set();
+  const files = sessionFiles(root), active = new Set(files), best = new Map(), warnings = new Set(), prompts = new Map();
   for (const file of cache.keys()) if (!active.has(file)) cache.delete(file);
   for (const file of files) {
     const parsed = readSession(file);
     const localWarnings = [...parsed.warnings];
-    const records = sessionRecords({ ...parsed, warnings: localWarnings }, machine);
+    const records = sessionRecords({ ...parsed, warnings: localWarnings }, machine, prompts);
     for (const warning of localWarnings) warnings.add(warning);
     for (const record of records) {
       const previous = best.get(record.requestId);
       if (!previous || total(record) > total(previous) || (total(record) === total(previous) && record.out > previous.out)) best.set(record.requestId, record);
     }
   }
-  return { recs: [...best.values()], meta: { sessions: files.length, warnings: [...warnings] } };
+  return { recs: [...best.values()], prompts: [...prompts.values()], meta: { sessions: files.length, warnings: [...warnings] } };
 }

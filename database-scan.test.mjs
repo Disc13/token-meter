@@ -22,11 +22,16 @@ function fixture(t, beforeCleanup = async () => {}) {
   t.after(async () => { await beforeCleanup(); for (const db of handles) db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const open = create('open'), devin = create('devin'), cursor = create('cursor'), tracking = create('tracking');
   const now = Date.now();
-  open.db.exec('CREATE TABLE message(time_created INTEGER,data TEXT); CREATE TABLE event(data BLOB)');
+  open.db.exec(`CREATE TABLE message(time_created INTEGER,data TEXT,id TEXT,session_id TEXT);
+    CREATE TABLE session(id TEXT,parent_id TEXT); CREATE TABLE part(message_id TEXT,data TEXT);
+    INSERT INTO session VALUES('main',NULL),('child','main'); CREATE TABLE event(data BLOB)`);
   const usage = { tokens: { input: 10, output: 4, reasoning: 1, cache: { read: 20, write: 2 } }, modelID: 'test-model', cost: .1 };
-  open.db.prepare('INSERT INTO message VALUES(?,?)').run(now, JSON.stringify(usage));
-  open.db.prepare('INSERT INTO message VALUES(?,?)').run(now, JSON.stringify({ role: 'user', summary: { diffs: ['x'.repeat(1000000)] } }));
-  open.db.prepare('INSERT INTO message VALUES(?,?)').run(now, '{"tokens":');
+  open.db.prepare('INSERT INTO message(time_created,data) VALUES(?,?)').run(now, JSON.stringify(usage));
+  for (const [id,session,type,synthetic] of [['a','main','text',false],['a','main','file',false],['b','main','text',true],['c','main','compaction',false],['d','child','text',false]]) {
+    if(type!=='file') open.db.prepare('INSERT INTO message VALUES(?,?,?,?)').run(now,JSON.stringify({role:'user',summary:{diffs:['x'.repeat(250000)]}}),id,session);
+    open.db.prepare('INSERT INTO part VALUES(?,?)').run(id,JSON.stringify({type,synthetic}));
+  }
+  open.db.prepare('INSERT INTO message(time_created,data) VALUES(?,?)').run(now, '{"tokens":');
   open.db.exec('INSERT INTO event VALUES(zeroblob(1000000))');
   devin.db.exec('CREATE TABLE sessions(id TEXT,model TEXT); CREATE TABLE message_nodes(session_id TEXT,chat_message TEXT,created_at TEXT)');
   devin.db.prepare('INSERT INTO sessions VALUES(?,?)').run('session', 'current-model');
@@ -36,6 +41,7 @@ function fixture(t, beforeCleanup = async () => {}) {
   addDevin(message); addDevin(message);
   addDevin({ role: 'assistant', metadata: { request_id: 'r2', num_tokens: 9, generation_model: 'test-model' } });
   addDevin({ ...message, role: 'user' });
+  for (const id of ['u','u','v']) addDevin({role:'user',message_id:id,metadata:{is_user_input:id==='u',created_at:new Date(now).toISOString()}});
   cursor.db.exec('CREATE TABLE cursorDiskKV(key TEXT PRIMARY KEY,value TEXT)');
   const put = (key, value) => cursor.db.prepare('INSERT INTO cursorDiskKV VALUES(?,?)').run(key, JSON.stringify(value));
   put('composerData:conv', { modelConfig: { modelName: 'test-model' } });
@@ -101,13 +107,16 @@ test('API needs no temporary DB space, retains failed sources, and recovers Curs
   }
   let stats = await settled();
   assert.equal(stats.tokens, 77); assert.deepEqual(stats.errs, []);
+  assert.equal(stats.prompts,4);
+  assert.deepEqual(Object.fromEntries(stats.byCli.map(r=>[r.name,r.prompts])),{opencode:1,devin:1,cursor:2});
   f.open.db.exec('ALTER TABLE message RENAME TO unavailable');
   stats = await fetchStats(true);
   assert.equal(stats.byCli.find(r => r.name === 'opencode').tokens, 37);
   assert.equal(stats.sources.opencode.stale, true); assert.match(stats.errs.join(' '), /opencode/);
+  assert.equal(stats.prompts,4);
   await settled();
   f.open.db.exec('ALTER TABLE unavailable RENAME TO message');
-  f.open.db.prepare('INSERT INTO message VALUES(?,?)').run(f.now, JSON.stringify(f.usage));
+  f.open.db.prepare('INSERT INTO message(time_created,data) VALUES(?,?)').run(f.now, JSON.stringify(f.usage));
   await fetchStats(true); stats = await settled();
   assert.equal(stats.byCli.find(r => r.name === 'opencode').tokens, 74);
   assert.equal(stats.sources.opencode.stale, false); assert.deepEqual(stats.errs, []);
@@ -130,5 +139,6 @@ test('API needs no temporary DB space, retains failed sources, and recovers Curs
   await fetchStats(true); stats = await settled();
   assert.equal(stats.byCli.some(r => r.name === 'cursor'), false);
   assert.equal(stats.sources.cursor.estRecords, 0);
+  assert.equal(stats.prompts,2);
   assert.equal(f.open.db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
 });
