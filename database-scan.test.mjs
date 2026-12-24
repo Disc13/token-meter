@@ -29,8 +29,9 @@ function fixture(t, beforeCleanup = async () => {}) {
   open.db.prepare('INSERT INTO message(time_created,data) VALUES(?,?)').run(now, JSON.stringify(usage));
   for (const [id,session,type,synthetic] of [['a','main','text',false],['a','main','file',false],['b','main','text',true],['c','main','compaction',false],['d','child','text',false]]) {
     if(type!=='file') open.db.prepare('INSERT INTO message VALUES(?,?,?,?)').run(now,JSON.stringify({role:'user',summary:{diffs:['x'.repeat(250000)]}}),id,session);
-    open.db.prepare('INSERT INTO part VALUES(?,?)').run(id,JSON.stringify({type,synthetic}));
+    open.db.prepare('INSERT INTO part VALUES(?,?)').run(id,JSON.stringify({type,synthetic,text:'A 你'}));
   }
+  open.db.prepare('INSERT INTO part VALUES(?,?)').run('a',JSON.stringify({type:'text',text:'OK!'}));
   open.db.prepare('INSERT INTO message(time_created,data) VALUES(?,?)').run(now, '{"tokens":');
   open.db.exec('INSERT INTO event VALUES(zeroblob(1000000))');
   devin.db.exec('CREATE TABLE sessions(id TEXT,model TEXT); CREATE TABLE message_nodes(session_id TEXT,chat_message TEXT,created_at TEXT)');
@@ -41,7 +42,9 @@ function fixture(t, beforeCleanup = async () => {}) {
   addDevin(message); addDevin(message);
   addDevin({ role: 'assistant', metadata: { request_id: 'r2', num_tokens: 9, generation_model: 'test-model' } });
   addDevin({ ...message, role: 'user' });
-  for (const id of ['u','u','v']) addDevin({role:'user',message_id:id,metadata:{is_user_input:id==='u',created_at:new Date(now).toISOString()}});
+  for (const id of ['u','u','v']) addDevin({role:'user',message_id:id,content:'attached file',metadata:{
+    extensions:{'chisel/acp-content-blocks':[{type:'text',text:'改一下'},{type:'resource',text:'attached file'}]},
+    is_user_input:id==='u',created_at:new Date(now).toISOString()}});
   cursor.db.exec('CREATE TABLE cursorDiskKV(key TEXT PRIMARY KEY,value TEXT)');
   const put = (key, value) => cursor.db.prepare('INSERT INTO cursorDiskKV VALUES(?,?)').run(key, JSON.stringify(value));
   put('composerData:conv', { modelConfig: { modelName: 'test-model' } });
@@ -108,6 +111,8 @@ test('API needs no temporary DB space, retains failed sources, and recovers Curs
   let stats = await settled();
   assert.equal(stats.tokens, 77); assert.deepEqual(stats.errs, []);
   assert.equal(stats.prompts,4);
+  assert.equal(stats.chars,14);
+  assert.deepEqual(Object.fromEntries(stats.byCli.map(r=>[r.name,r.chars])),{opencode:5,devin:3,cursor:6});
   assert.deepEqual(Object.fromEntries(stats.byCli.map(r=>[r.name,r.prompts])),{opencode:1,devin:1,cursor:2});
   f.open.db.exec('ALTER TABLE message RENAME TO unavailable');
   stats = await fetchStats(true);

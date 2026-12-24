@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {promptChars} from './prompts.mjs';
 import {scanCodex,scanCodexData,scanClaudeLike,aggregate,listUsd,rateFor,codexAdvance} from './server.mjs';
 
 const vec=(i,c,o,r=0,w=0)=>({input_tokens:i,cached_input_tokens:c,output_tokens:o,reasoning_output_tokens:r,cache_write_input_tokens:w,total_tokens:i+o});
@@ -28,26 +29,39 @@ test('upgraded Codex logs retain earlier unthreaded prompts without double count
  const mirror=event('event_msg',{type:'user_message',message:'repeat'},2);
  const modern=event('event_msg',{type:'item_completed',turn_id:'turn',item:{type:'UserMessage',id:'b',content:[{type:'text',text:'repeat'}]}},3);
  const result=scanCodexData(fixture(t,[[meta('a'),first,mirror,modern]]));
- assert.deepEqual(result.prompts,[Date.parse(first.timestamp),Date.parse(at)]);
+ assert.deepEqual(result.prompts,[{t:Date.parse(first.timestamp),chars:6},{t:Date.parse(at),chars:6}]);
+});
+test('visible characters exclude whitespace, attachment metadata and inserted context',()=>{
+ assert.equal(promptChars('中 A1！ \n👩‍💻e\u0301\t'),6);
+ assert.equal(promptChars([{type:'image',text:'image bytes'}]),0);
+ assert.equal(promptChars('# Files mentioned by the user:\nsecret.png\n## My request:\n图？','codex'),2);
+ assert.equal(promptChars('<in-app-browser-context source="ambient">hidden</in-app-browser-context>\r\n## My request:\r\n你好','codex'),2);
+ assert.equal(promptChars('abc<system-reminder>hidden</system-reminder>','claude'),3);
+ assert.equal(promptChars('metadata<user_query>hi 请</user_query>','cursor'),3);
+ assert.equal(promptChars('继续\n\n=== Message 0 - user ===\nold\n=== Message 1 - assistant ===\nmore','devin'),2);
+ assert.equal(promptChars('## My request:\n新','codex'),13);
 });
 test('Claude and cmdc exclude tool results, injected records and replayed IDs',t=>{
  const msg={type:'user',uuid:'a',timestamp:at,message:{role:'user',content:'repeat'}};
  const files=fixture(t,[[msg,msg,{...msg,uuid:'b',isMeta:true},{...msg,uuid:'c',isSidechain:true},
   {...msg,uuid:'d',message:{role:'user',content:[{type:'tool_result'}]}}]]);
- assert.deepEqual(scanClaudeLike(path.dirname(files[0]),'claude',{}).prompts,[Date.parse(at)]);
+ assert.deepEqual(scanClaudeLike(path.dirname(files[0]),'claude',{}).prompts,[{t:Date.parse(at),chars:6}]);
  const cmd=(id,messageId,injected=false)=>({type:'message',id,timestamp:at,message:{role:'user',content:[{type:'text',text:'repeat'}],meta:{source:'steering',messageId,injected}}});
  const f=fixture(t,[[cmd(1,'x'),cmd(2,'x'),cmd(3,'y'),cmd(4,'z',true)]]);
  assert.equal(scanClaudeLike(path.dirname(f[0]),'cmdc',{}).prompts.length,2);
 });
 test('prompt-only hours and months stay independent of token requests, prices and model totals',()=>{
  const now=Date.now(),past=new Date(now);past.setDate(past.getDate()-45);
- const inputs=[now,now,past.getTime(),now+864e5].map(t=>({t,cli:'dsh'}));
+ const inputs=[now,now,past.getTime(),now+864e5].map((t,chars)=>({t,cli:'dsh',chars}));
  const recs=[{cli:'codex',machine:'pc',model:'gpt-6.1-sol',t:now,in:2,out:3,cr:0,cw:0}];
  for(const range of [864e5,7*864e5,30*864e5,null]){
   const a=aggregate(recs,range,inputs);
   assert.equal(a.tokens,5);assert.equal(a.codex.requests,1);assert.equal(a.byModel.length,1);
   assert.equal(a.prompts,range==null?3:2);assert.equal(a.byCli.find(r=>r.name==='dsh').prompts,a.prompts);
   assert.equal(a.promptStacks.reduce((n,b)=>n+(b.parts.dsh||0),0),a.prompts);
+  assert.equal(a.chars,range==null?3:1);
+  assert.equal(a.charStacks.reduce((n,b)=>n+(b.parts.dsh||0),0),a.chars);
+  assert.equal(a.byCli.find(r=>r.name==='dsh').chars,a.chars);
   assert.deepEqual(a.promptStacks.map(b=>b.label),a.stacks.map(b=>b.label));
  }
 });

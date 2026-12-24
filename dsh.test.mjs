@@ -156,7 +156,7 @@ test('dsh counts only direct input, skipping seed history, delegated work and au
   f.write('fork',[head('fork',{isSeeded:true}),input(1,'parent'),event('session/end-seed',2,{inherited:true}),input(3,'two')]);
   f.write('child',[head('child',{delegationDepth:1}),input(1,'delegate')]);
   const result = scanDsh(f.root);
-  assert.deepEqual(result.prompts.sort(),[at+1,at+3]);
+  assert.deepEqual(result.prompts.sort((a,b)=>a.t-b.t),[{t:at+1,chars:7},{t:at+3,chars:7}]);
   assert.deepEqual(result.recs,[]);
   assert.ok(!JSON.stringify(result).includes('private'));
 });
@@ -192,10 +192,10 @@ test('configured dsh source appears in API and panel, fast refresh updates it, r
   await new Promise(resolve => setTimeout(resolve, 5200));
   rows.push(message(2, u(9), 2),input(3,'first')); fs.writeFileSync(file, rows.map(v => JSON.stringify(v) + '\n').join(''));
   stats = await read(); assert.equal(stats.tokens, 25); assert.equal(stats.sources.dsh.records, 2);
-  assert.equal(stats.prompts,1);assert.equal(stats.byCli[0].prompts,1);
+  assert.equal(stats.prompts,1);assert.equal(stats.byCli[0].prompts,1);assert.equal(stats.chars,7);
   fs.writeFileSync(file, '{broken\n'); stats = await read(true);
   assert.equal(stats.tokens, 25); assert.equal(stats.sources.dsh.stale, true); assert.match(stats.errs.join(' '), /dsh/);
-  assert.equal(stats.prompts,1);
+  assert.equal(stats.prompts,1);assert.equal(stats.chars,7);
   fs.writeFileSync(file, rows.map(v => JSON.stringify(v) + '\n').join('')); stats = await read(true);
   assert.equal(stats.tokens, 25); assert.equal(stats.sources.dsh.stale, false); assert.deepEqual(stats.errs, []);
 });

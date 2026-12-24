@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
+import { notePrompt, promptChars } from './prompts.mjs';
 import * as zlib from 'node:zlib';
 
 const cache = new Map();
@@ -100,7 +101,7 @@ function readSession(file) {
       events.push({ ...base, model: label(route.model), provider: label(route.provider) });
     } else if (type === 'session/end-seed') events.push({ ...base, inherited: data.inherited === true });
     else if (type === 'user/message' && data.source?.kind === 'user') {
-      events.push({ ...base, messageId: label(data.id) || label(data.source.rpcId) });
+      events.push({ ...base, messageId: label(data.id) || label(data.source.rpcId), chars: promptChars(data.content, 'dsh') });
     } else if (type === 'llm/retry-started') events.push(base);
     else if (type === 'assistant/chunk' && ['usage', 'finish'].includes(data.chunk?.type)) {
       events.push({ ...base, sample: usage(data.chunk.usage), chunk: data.chunk.type }); references.add(event.seq);
@@ -187,8 +188,7 @@ function sessionRecords({ header, events, warnings }, machine, prompts) {
     if (event.type === 'user/message') {
       if (!header.delegated && event.seq > cutoff) {
         const id = event.messageId || `${header.id}:${event.seq}`;
-        const t = typeof event.time === 'number' ? event.time : Date.parse(event.time);
-        if (t > 0) prompts.set(id, Math.min(prompts.get(id) ?? Infinity, t));
+        notePrompt(prompts, id, event.time, event.chars);
       }
       continue;
     }

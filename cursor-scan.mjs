@@ -1,6 +1,27 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import fs from 'node:fs';
 import { readKeyPages } from './sqlite-read.mjs';
+import { notePrompt, promptChars } from './prompts.mjs';
+
+// Cursor often stores two representations of the very same submission.
+function cursorText(j) {
+  if (typeof j.text === 'string' && j.text.trim()) return j.text;
+  if (!j.richText) return '';
+  let doc = j.richText;
+  if (typeof doc === 'string') {
+    if (!doc.trimStart().startsWith('{')) return doc;
+    try { doc = JSON.parse(doc); } catch { return ''; }
+  }
+  const parts = [], pending = [doc];
+  while (pending.length) {
+    const node = pending.pop();
+    if (node?.type === 'text' && typeof node.text === 'string') parts.push(node.text);
+    else if (Array.isArray(node?.content)) {
+      for (let i = node.content.length - 1; i >= 0; i--) pending.push(node.content[i]);
+    }
+  }
+  return parts.join('');
+}
 const CAP = 256000;
 function estTok(str) {
   if (!str) return 0;
@@ -38,8 +59,7 @@ export function scanCursorData(p, machine) {
       const j = JSON.parse(v);
       const user = j.type === 'user' || j.type === 1;
       if (user && !j.isSynthetic && !j.isToolResult && ((typeof j.text === 'string' && j.text.trim()) || j.richText || j.images?.length || j.attachedCodeChunks?.length)) {
-        const t = Date.parse(j.createdAt), id = j.bubbleId || r.key;
-        if (t > 0) prompts.set(id, Math.min(prompts.get(id) ?? Infinity, t));
+        notePrompt(prompts, j.bubbleId || r.key, j.createdAt, promptChars(cursorText(j), 'cursor'));
       }
       if (!v.includes('tokenCount')) continue;
       const text = (j.text || '') + (j.richText || '') + (typeof j.thinking === 'string' ? j.thinking : '')

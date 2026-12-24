@@ -22,7 +22,7 @@ export function createSourceScanner(entries) {
         sources[name] = { ...(last?.meta || { records: 0, lastSuccessAt: null }),
           stale: !!last?.available, error: error.message };
       }
-      for (const t of previous.get(name)?.prompts || []) prompts.push({ cli: name, t });
+      for (const prompt of previous.get(name)?.prompts || []) prompts.push({ cli: name, ...prompt });
     }
     return { records, prompts, errs, sources, ms: Math.round(performance.now() - started) };
   }
