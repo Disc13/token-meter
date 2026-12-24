@@ -79,7 +79,7 @@ test('API needs no temporary DB space, retains failed sources, and recovers Curs
   await new Promise(resolve => reserved.close(resolve));
   const config = path.join(f.dir, 'config.json'), notDirectory = path.join(f.dir, 'cannot-create-temp-files');
   fs.writeFileSync(notDirectory, 'This is a file, not a temp directory.');
-  fs.writeFileSync(config, JSON.stringify({ port, sources: { cmdc: false, codex: false, claude: false,
+  fs.writeFileSync(config, JSON.stringify({ port, sources: { cmdc: false, codex: false, dsh: false, claude: false,
     opencode: f.open.file, devin: f.devin.file, cursor: f.cursor.file, cursorTracking: f.tracking.file } }));
   child = spawn(process.execPath, ['--no-warnings', fileURLToPath(new URL('./server.mjs', import.meta.url))], {
     cwd: f.dir, env: { ...process.env, TOKEN_METER_CONFIG: config, TOKEN_METER_PORT: String(port),

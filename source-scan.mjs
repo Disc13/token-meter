@@ -15,6 +15,7 @@ export function createSourceScanner(entries) {
         previous.set(name, { recs, meta, available: value !== null });
         for (const record of recs) records.push(record);
         sources[name] = meta;
+        for (const warning of meta.warnings || []) errs.push(`${name}: ${warning}`);
       } catch (error) {
         errs.push(`${name}: ${error.message}`);
         if (last) for (const record of last.recs) records.push(record);
@@ -24,10 +25,10 @@ export function createSourceScanner(entries) {
     }
     return { records, errs, sources, ms: Math.round(performance.now() - started) };
   }
-  // Codex also has a faster refresh path; its newest successful result must
-  // become the fallback used by the next full scan.
-  scanSources.remember = (name, recs) => previous.set(name, { recs, available: true,
-    meta: { ...(previous.get(name)?.meta || {}), records: recs.length,
+  // Fast-refresh sources must share their newest successful result with the
+  // fallback used by the next full scan.
+  scanSources.remember = (name, recs, meta = {}) => previous.set(name, { recs, available: true,
+    meta: { ...(previous.get(name)?.meta || {}), ...meta, records: recs.length,
       available: true, lastSuccessAt: Date.now(), stale: false } });
   return scanSources;
 }

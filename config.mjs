@@ -18,6 +18,7 @@ export function loadConfig({ directory = path.dirname(fileURLToPath(import.meta.
   const defaults = {
     cmdc: path.join(home, '.commandcode', 'projects'),
     codex: env.CODEX_HOME || path.join(home, '.codex'),
+    dsh: env.DSH_HOME || path.join(home, '.dsh'),
     claude: path.join(env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'projects'),
     opencode: path.join(env.XDG_DATA_HOME || path.join(home, '.local', 'share'), 'opencode', 'opencode.db'),
     devin: path.join(app, 'devin', 'cli', 'sessions.db'),

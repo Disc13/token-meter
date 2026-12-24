@@ -20,6 +20,7 @@ Token Meter 将多个 Agent 的本地用量记录汇总到一个小窗，帮助�
 | Agent | 支持情况 |
 | --- | --- |
 | Codex CLI / Desktop | 基于本地 usage 统计，提供输入、缓存、输出和推理明细。 |
+| DeepSeek Harness / dsh | 读取本地会话 usage，分别统计输入、输出、缓存读取与缓存写入；支持压缩日志。 |
 | Claude Code | 读取本地会话中的 usage 记录。 |
 | Command Code / cmdc | 读取本地会话记录，按该工具的用量口径统计。 |
 | opencode | 读取本地用量记录。 |
@@ -60,6 +61,8 @@ cd token-meter
 
 手动启动时，双击 **`token-meter.vbs`**。重复启动不会创建多个托盘实例。
 
+dsh 默认读取 `~/.dsh/sessions`，也会识别 `DSH_HOME`。无需安装额外的用量插件；请求 usage 写入本地日志后，小窗会自动更新。读取 `.zstd` 压缩日志需要 Node.js 22.15 或更高版本，并具备内置 Zstd 支持。
+
 `deploy.bat` 默认启用登录自启。若不需要，可运行：
 
 ```powershell
@@ -87,6 +90,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -RemoveA
 
 - 未填写或设为 `null`：使用默认路径；设为 `false`：禁用该数据源。
 - Codex 填 `.codex` 根目录，Claude / cmdc 填 `projects` 目录；数据库来源填完整数据库文件路径。
+- dsh 的配置键为 `sources.dsh`，填 `.dsh` 根目录（不是 `sessions` 子目录），设为 `false` 可禁用。
 - 支持相对路径、`~/` 和 `%环境变量%`。相对路径以配置文件所在目录为基准；Windows 路径建议使用 `/`，或将反斜杠写为 `\\`。
 - 可用 `TOKEN_METER_CONFIG` 指定外部配置文件，或用 `TOKEN_METER_PORT` 覆盖端口。
 - 修改数据来源或端口后，需要退出并重新启动。
@@ -100,6 +104,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -RemoveA
 **费用为参考估价**：优先使用记录提供的费用，否则按内置价格快照折算。估算项目以 `≈` 标记；未收录价格的模型仍统计 token，但不计入已知费用。价格快照不会自动联网更新，估价不等于订阅扣款或平台正式账单。
 
 Cursor 当前采用估算方式，不适合用作精确对账依据。不同 Agent 的记录格式与用量定义也可能存在差异。
+
+dsh 的输入、缓存读取、缓存写入和输出是独立计数，推理不重复加到输出。统计会处理重试、分叉继承及日志版本迁移的重复记录，并计入有 usage 的上下文压缩调用；缺失 usage 的请求（例如未记录用量的标题生成）不计入。
 
 数据源暂时无法读取时，会提示异常并保留本次运行中上次成功的统计；恢复后自动更新。若尚无成功记录，应以异常提示为准，不能将空结果视为实际零用量。
 
@@ -119,7 +125,7 @@ Cursor 当前采用估算方式，不适合用作精确对账依据。不同 Age
 后端使用 Node.js 内置模块，托盘界面由 PowerShell 与 WebView2 承载。运行核心测试：
 
 ```powershell
-node --test server.test.mjs config.test.mjs ui-settings.test.mjs panel-motion.test.mjs sqlite-read.test.mjs database-scan.test.mjs
+node --test server.test.mjs config.test.mjs ui-settings.test.mjs panel-motion.test.mjs sqlite-read.test.mjs database-scan.test.mjs dsh.test.mjs
 ```
 
 宣传片源码与说明见 [video/README.md](video/README.md)。第三方 TokenBar 参考代码的授权见 [licenses/TokenBar-LICENSE.txt](licenses/TokenBar-LICENSE.txt)。

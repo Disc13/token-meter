@@ -20,24 +20,27 @@ test('默认数据路径随新设备用户目录变化，不依赖作者盘符',
   const options = fixture(t), config = loadConfig(options);
   assert.equal(config.port, 3080);
   assert.equal(config.paths.codex, path.join(options.home, '.codex'));
+  assert.equal(config.paths.dsh, path.join(options.home, '.dsh'));
   assert.equal(config.paths.devin, path.join(options.env.APPDATA, 'devin', 'cli', 'sessions.db'));
   assert.equal(config.paths.cursor, path.join(options.env.APPDATA, 'Cursor', 'User', 'globalStorage', 'state.vscdb'));
 });
 test('配置支持相对路径、用户目录、环境变量和禁用数据源', t => {
-  const options = fixture(t, { port: 4000, sources: { codex: './logs/codex', claude: '~/.claude/projects', cmdc: '%USERPROFILE%/.commandcode/projects', cursor: false } });
+  const options = fixture(t, { port: 4000, sources: { codex: './logs/codex', dsh: './dsh-store', claude: '~/.claude/projects', cmdc: '%USERPROFILE%/.commandcode/projects', cursor: false } });
   const config = loadConfig(options);
   assert.equal(config.port, 4000);
   assert.equal(config.paths.codex, path.join(options.directory, 'logs', 'codex'));
+  assert.equal(config.paths.dsh, path.join(options.directory, 'dsh-store'));
   assert.equal(config.paths.claude, path.join(options.home, '.claude', 'projects'));
   assert.equal(config.paths.cmdc, path.join(options.home, '.commandcode', 'projects'));
   assert.equal(config.paths.cursor, null);
 });
 test('环境变量覆盖端口，Agent 环境变量作为默认路径', t => {
   const options = fixture(t, { port: 4000 });
-  const env = { ...options.env, TOKEN_METER_PORT: '4500', CODEX_HOME: path.join(options.home, 'codex-data'), CLAUDE_CONFIG_DIR: path.join(options.home, 'claude-data'), XDG_DATA_HOME: path.join(options.home, 'xdg') };
+  const env = { ...options.env, TOKEN_METER_PORT: '4500', CODEX_HOME: path.join(options.home, 'codex-data'), DSH_HOME: path.join(options.home, 'dsh-data'), CLAUDE_CONFIG_DIR: path.join(options.home, 'claude-data'), XDG_DATA_HOME: path.join(options.home, 'xdg') };
   const config = loadConfig({ ...options, env });
   assert.equal(config.port, 4500);
   assert.equal(config.paths.codex, env.CODEX_HOME);
+  assert.equal(config.paths.dsh, env.DSH_HOME);
   assert.equal(config.paths.claude, path.join(env.CLAUDE_CONFIG_DIR, 'projects'));
   assert.equal(config.paths.opencode, path.join(env.XDG_DATA_HOME, 'opencode', 'opencode.db'));
 });
@@ -87,7 +90,7 @@ test('迁移后的实际 API 扫描配置来源，Cursor worker 也使用配置�
   const port = reservation.address().port;
   await new Promise(resolve => reservation.close(resolve));
   const configFile = path.join(directory, 'config.json');
-  fs.writeFileSync(configFile, JSON.stringify({ port, sources: { cmdc: false, claude: false, devin: false, opencode: false, codex: './data/codex', cursor: './data/cursor.vscdb', cursorTracking: false } }));
+  fs.writeFileSync(configFile, JSON.stringify({ port, sources: { cmdc: false, dsh: false, claude: false, devin: false, opencode: false, codex: './data/codex', cursor: './data/cursor.vscdb', cursorTracking: false } }));
   const serverFile = fileURLToPath(new URL('./server.mjs', import.meta.url));
   const env = { ...process.env, TOKEN_METER_CONFIG: configFile, USERPROFILE: home };
   delete env.TOKEN_METER_PORT;

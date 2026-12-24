@@ -38,7 +38,7 @@
 <script>
 'use strict';
 const $=id=>document.getElementById(id),motion=matchMedia('(prefers-reduced-motion: reduce)'),dark=matchMedia('(prefers-color-scheme: dark)');
-const CLI={codex:['Codex','#5592ee'],claude:['Claude','#d89752'],cmdc:['Command Code','#d67cab'],devin:['Devin','#43ae83'],opencode:['opencode','#46aab0'],cursor:['Cursor','#a385e2']};
+const CLI={codex:['Codex','#5592ee'],dsh:['DeepSeek Harness','#5974c6'],claude:['Claude','#d89752'],cmdc:['Command Code','#d67cab'],devin:['Devin','#43ae83'],opencode:['opencode','#46aab0'],cursor:['Cursor','#a385e2']};
 const nameOf=c=>CLI[c]?.[0]||c,colorOf=c=>CLI[c]?.[1]||'#8d9bb3';
 const fmt=n=>n>=1e9?(n/1e9).toFixed(2)+'B':n>=1e6?(n/1e6).toFixed(2)+'M':n>=1e3?(n/1e3).toFixed(1)+'K':Math.round(n).toLocaleString();
 const full=n=>Math.round(n).toLocaleString('en-US'),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));

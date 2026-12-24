@@ -10,6 +10,7 @@ import { loadConfig } from './config.mjs';
 import { readUi as readUiSettings, saveUi } from './ui-settings.mjs';
 import { readDatabase } from './sqlite-read.mjs';
 import { createSourceScanner } from './source-scan.mjs';
+import { scanDsh } from './dsh.mjs';
 
 const MACHINE = os.hostname();
 const DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -22,7 +23,7 @@ function readUi() {
 }
 function sourcePaths() {
   return [
-    ['cmdc', 'Command Code'], ['codex', 'Codex CLI / Desktop'], ['claude', 'Claude Code'],
+    ['cmdc', 'Command Code'], ['codex', 'Codex CLI / Desktop'], ['dsh', 'DeepSeek Harness'], ['claude', 'Claude Code'],
     ['opencode', 'opencode'], ['devin', 'Devin CLI'], ['cursor', 'Cursor'],
   ].map(([id, name]) => ({ id, name, path: PATHS[id], enabled: !!PATHS[id], exists: !!PATHS[id] && fs.existsSync(PATHS[id]) }));
 }
@@ -498,7 +499,7 @@ function scanCursor(file = PATHS.cursor ? PATHS.cursorTracking : null) {
 }
 
 const SOURCES = [
-  ['cmdc', scanCmdc], ['codex', scanCodex], ['claude', scanClaude],
+  ['cmdc', scanCmdc], ['codex', scanCodex], ['dsh', () => scanDsh(PATHS.dsh, MACHINE)], ['claude', scanClaude],
   ['opencode', scanOpencode], ['devin', scanDevin], ['cursor', scanCursor],
 ];
 
@@ -631,6 +632,24 @@ function refresh(force = false) {
   if (force || Date.now()-cursorAttemptAt > (cursorEstimateError ? 60000 : 15*60000)) startCursorScan();
   return cache;
 }
+function refreshFastSource(name, scan) {
+  try {
+    const value = scan();
+    if (value === null && cache.sources[name]?.available) throw new Error('数据文件暂时不可用');
+    if (value === null) return;
+    const records = Array.isArray(value) ? value : value.recs;
+    const meta = { ...(value.meta || {}), records: records.length, available: true, lastSuccessAt: Date.now(), stale: false };
+    cache.records = cache.records.filter(r => r.cli !== name).concat(records);
+    scanAll.remember(name, records, meta);
+    cache.sources[name] = meta;
+    cache.errs = cache.errs.filter(e => !e.startsWith(name + ': '));
+    for (const warning of meta.warnings || []) cache.errs.push(`${name}: ${warning}`);
+  } catch (error) {
+    cache.errs = cache.errs.filter(e => !e.startsWith(name + ': '));
+    cache.errs.push(`${name}: ${error.message}`);
+    cache.sources[name] = { ...cache.sources[name], stale: !!cache.sources[name]?.lastSuccessAt, error: error.message };
+  }
+}
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 export { scanCodex, codexAdvance, usageVec, aggregate, rateFor, listUsd, scanAll, scanOpencode, scanDevin, scanCursor };
 if (isMain && process.argv.includes('--audit')) {
@@ -661,21 +680,17 @@ if (isMain) http.createServer((req, res) => {
   const u = new URL(req.url, 'x://x');
   if (u.pathname === '/api') {
     if (u.searchParams.get('refresh') || Date.now()-cache.at > 60000) refresh(!!u.searchParams.get('refresh'));
-    else if (Date.now()-(cache.codexAt || cache.at) > 5000) {
-      try {
-        const records = scanCodex();
-        cache.records = cache.records.filter(r=>r.cli !== 'codex').concat(records);
-        scanAll.remember('codex', records);
-        cache.sources.codex = {records:records.length,lastSuccessAt:Date.now(),stale:false};
-        cache.codexAt = Date.now();
-      } catch (e) { cache.errs.push('codex: '+e.message); }
+    else if (Date.now()-(cache.fastAt || cache.at) > 5000) {
+      refreshFastSource('codex', scanCodex);
+      refreshFastSource('dsh', () => scanDsh(PATHS.dsh, MACHINE));
+      cache.fastAt = Date.now();
     }
     const range = u.searchParams.get('range') || 'day';
     if (!(range in RANGE)) { res.writeHead(400,{'content-type':'application/json'}); res.end('{"error":"invalid range"}'); return; }
     const a = aggregate(cache.records, RANGE[range]);
     res.setHeader('content-type', 'application/json; charset=utf-8');
     res.setHeader('cache-control','no-store');
-    res.end(JSON.stringify({ ...a, range, rangeLabel: RANGE_LABEL[range], scanMs: cache.ms, at: Math.max(cache.at,cache.codexAt||0), errs: cache.errs, machine: MACHINE, sources: cache.sources }));
+    res.end(JSON.stringify({ ...a, range, rangeLabel: RANGE_LABEL[range], scanMs: cache.ms, at: Math.max(cache.at,cache.fastAt||0), errs: cache.errs, machine: MACHINE, sources: cache.sources }));
   } else if (u.pathname === '/api/ui' && req.method === 'GET') {
     res.setHeader('content-type', 'application/json; charset=utf-8');
     res.end(JSON.stringify({ ...readUi(), paths: sourcePaths(), configFile: CONFIG.file }));
