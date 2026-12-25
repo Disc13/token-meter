@@ -3,6 +3,23 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 const panel=fs.readFileSync(new URL('./panel.html',import.meta.url),'utf8');
+test('chart, legend and list share distinct agent colors across system themes',()=>{
+  const c=vm.createContext({});
+  vm.runInContext(panel.slice(panel.indexOf('const CLI='),panel.indexOf('const fmt=')),c);
+  const themes=[...panel.matchAll(/:root\{([^{}]*--codex:[^{}]*)\}/g)].map(match=>
+    Object.fromEntries([...match[1].matchAll(/(--[\w-]+):(#[\da-f]{6});/gi)].map(([,key,color])=>[key,color])));
+  assert.equal(themes.length,2);
+  const agents=['codex','dsh','opencode','claude','devin','cmdc','cursor','multiple'];
+  for(const theme of themes){
+    const colors=agents.map(agent=>{
+      const canvas=c.colorOf(agent,{getPropertyValue:key=>theme[key]});
+      assert.match(canvas,/^#[\da-f]{6}$/i);
+      assert.equal(theme[c.colorOf(agent).slice(4,-1)],canvas);
+      return canvas;
+    });
+    assert.equal(new Set([...colors,theme['--prompt-ink'],theme['--char-ink']]).size,10);
+  }
+});
 test('two simultaneous lines use common bins, independent axes and both hover totals',()=>{
   const nodes={},data={range:'7d',chartLabel:'近 7 天',tokens:1000000,prompts:3,chars:32,
     charStacks:[{label:'day1',parts:{codex:10}},{label:'day2',parts:{dsh:22}}],
@@ -26,7 +43,7 @@ test('two simultaneous lines use common bins, independent axes and both hover to
       setLineDash(){},stroke(){if(this.lineWidth===1.7)paths.push(this.strokeStyle)}
     },{get:(obj,key)=>obj[key]??(()=>{})})});
   Object.assign(c.canvas,{clientWidth:280,clientHeight:102});
-  c.chartDraw();assert.deepEqual(paths,['--fg','--char-ink']);
+  c.chartDraw();assert.deepEqual(paths,['--prompt-ink','--char-ink']);
   for(const n of [0,1,2,3,11,173,2000])assert.ok(c.promptScale(n)>=Math.max(1,n));
 });
 const renderer=panel.match(/async function renderList\(\)\{[\s\S]*?(?=\nfunction listSignature)/)[0];
